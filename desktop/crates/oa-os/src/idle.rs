@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 fn x11_screensaver_idle_ms() -> Option<u64> {
-    use std::ffi::{c_int, c_ulong, c_void, CStr};
+    use std::ffi::{c_int, c_ulong, c_void};
 
     #[repr(C)]
     struct XScreenSaverInfo {
@@ -23,46 +23,22 @@ fn x11_screensaver_idle_ms() -> Option<u64> {
         unsafe extern "C" fn(*mut c_void, c_ulong, *mut XScreenSaverInfo) -> c_int;
 
     unsafe {
-        let x11 = libc::dlopen(
-            CStr::from_bytes_with_nul_unchecked(b"libX11.so.6\0").as_ptr(),
-            libc::RTLD_LAZY,
-        );
+        let x11 = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
         if x11.is_null() {
             return None;
         }
-        let xss = libc::dlopen(
-            CStr::from_bytes_with_nul_unchecked(b"libXss.so.1\0").as_ptr(),
-            libc::RTLD_LAZY,
-        );
+        let xss = libc::dlopen(c"libXss.so.1".as_ptr(), libc::RTLD_LAZY);
         if xss.is_null() {
             libc::dlclose(x11);
             return None;
         }
 
-        let open_sym = libc::dlsym(
-            x11,
-            CStr::from_bytes_with_nul_unchecked(b"XOpenDisplay\0").as_ptr(),
-        );
-        let close_sym = libc::dlsym(
-            x11,
-            CStr::from_bytes_with_nul_unchecked(b"XCloseDisplay\0").as_ptr(),
-        );
-        let root_sym = libc::dlsym(
-            x11,
-            CStr::from_bytes_with_nul_unchecked(b"XDefaultRootWindow\0").as_ptr(),
-        );
-        let free_sym = libc::dlsym(
-            x11,
-            CStr::from_bytes_with_nul_unchecked(b"XFree\0").as_ptr(),
-        );
-        let alloc_sym = libc::dlsym(
-            xss,
-            CStr::from_bytes_with_nul_unchecked(b"XScreenSaverAllocInfo\0").as_ptr(),
-        );
-        let query_sym = libc::dlsym(
-            xss,
-            CStr::from_bytes_with_nul_unchecked(b"XScreenSaverQueryInfo\0").as_ptr(),
-        );
+        let open_sym = libc::dlsym(x11, c"XOpenDisplay".as_ptr());
+        let close_sym = libc::dlsym(x11, c"XCloseDisplay".as_ptr());
+        let root_sym = libc::dlsym(x11, c"XDefaultRootWindow".as_ptr());
+        let free_sym = libc::dlsym(x11, c"XFree".as_ptr());
+        let alloc_sym = libc::dlsym(xss, c"XScreenSaverAllocInfo".as_ptr());
+        let query_sym = libc::dlsym(xss, c"XScreenSaverQueryInfo".as_ptr());
 
         let mut result = None;
         if !open_sym.is_null()

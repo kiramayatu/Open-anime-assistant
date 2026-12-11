@@ -3,13 +3,27 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-/// Return `true` if `server_url` points to localhost / loopback.
+/// Return `true` if `server_url` points strictly to localhost / loopback.
 pub fn is_local_server_url(server_url: &str) -> bool {
-    let lower = server_url.trim().to_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
+    let trimmed = server_url.trim();
+    let Some(after_scheme) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.starts_with('[') {
+        let host = host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[');
+        return host == "::1";
+    }
+    let host = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+    host == "127.0.0.1" || host == "localhost"
 }
 
 /// Locate the repository root containing `run_server.py` relative to `start_dir`.
@@ -107,6 +121,9 @@ mod tests {
     fn detects_local_vs_remote_urls() {
         assert!(is_local_server_url("http://127.0.0.1:12393"));
         assert!(is_local_server_url("https://localhost:12393/"));
+        assert!(is_local_server_url("http://[::1]:12393"));
+        assert!(!is_local_server_url("http://localhost.evil.com:12393"));
+        assert!(!is_local_server_url("http://127.0.0.1.evil.com"));
         assert!(!is_local_server_url("https://192.168.0.10:12393"));
         assert!(!is_local_server_url("https://vtuber.example.com"));
     }

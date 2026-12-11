@@ -19,6 +19,7 @@ from .llm_provider_routes import init_llm_provider_routes
 from .tts_provider_routes import init_tts_provider_routes
 from .mcp_routes import init_mcp_routes
 from .avatar_manager import init_avatar_model_routes
+from .resource_manager import init_resource_manager_routes
 from .service_context import ServiceContext
 from .config_manager.utils import Config
 
@@ -56,6 +57,21 @@ class AvatarStaticFiles(CORSStaticFiles):
             return Response("Forbidden file type", status_code=403)
         response = await super().get_response(path, scope)
         response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+
+class CacheStaticFiles(StarletteStaticFiles):
+    """
+    Audio cache handler restricting served files to audio formats without wildcard CORS.
+    """
+
+    async def get_response(self, path: str, scope):
+        allowed_extensions = (".wav", ".mp3", ".ogg", ".opus", ".flac")
+        if not any(path.lower().endswith(ext) for ext in allowed_extensions):
+            return Response("Forbidden file type", status_code=403)
+        response = await super().get_response(path, scope)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "private, no-store"
         return response
 
 
@@ -143,6 +159,9 @@ class WebSocketServer:
         self.app.include_router(
             init_avatar_model_routes(default_context_cache=self.default_context_cache),
         )
+        self.app.include_router(
+            init_resource_manager_routes(default_context_cache=self.default_context_cache),
+        )
 
         # Initialize and include proxy routes if proxy is enabled
         if hasattr(system_config, "enable_proxy") and system_config.enable_proxy:
@@ -155,7 +174,7 @@ class WebSocketServer:
             os.makedirs("cache")
         self.app.mount(
             "/cache",
-            CORSStaticFiles(directory="cache"),
+            CacheStaticFiles(directory="cache"),
             name="cache",
         )
 

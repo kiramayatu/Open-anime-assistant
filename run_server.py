@@ -8,7 +8,10 @@ import ipaddress
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import tomli
+try:
+    import tomllib as tomli
+except ModuleNotFoundError:
+    import tomli
 import uvicorn
 from loguru import logger
 from upgrade_codes.upgrade_manager import UpgradeManager

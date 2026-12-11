@@ -34,6 +34,11 @@ async def handle_conversation_trigger(
     metadata = None
 
     if msg_type == "ai-speak-signal":
+        from ..resource_manager import get_resource_manager
+
+        if not get_resource_manager().is_enabled("proactive"):
+            logger.info("Ignoring ai-speak-signal: Proactive Reminders & Webhooks module is disabled.")
+            return
         try:
             # Get proactive speak prompt from config
             prompt_name = "proactive_speak_prompt"

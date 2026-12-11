@@ -21,25 +21,21 @@ dependencies = [
     "numpy>=1.26.4,<2",
     "onnxruntime>=1.20.1",
     "openai>=1.57.4",
-    "pre-commit>=4.1.0",
     "pydub>=0.25.1",
     "pysbd>=0.3.4",
     "pyttsx3>=2.98",
     "pyyaml>=6.0.2",
     "requests>=2.32.3",
     "ruamel-yaml>=0.18.10",
-    "ruff>=0.8.6",
     "scipy>=1.14.1",
     "sherpa-onnx>=1.10.39",
     "soundfile>=0.12.1",
-    "tomli>=2.2.1",
+    "tomli>=2.2.1; python_version < '3.11'",
     "torch==2.2.2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "torch>=2.6.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "torch>=2.6.0; sys_platform != 'darwin'",
     "tqdm>=4.67.1",
     "uvicorn[standard]>=0.33.0",
-    "websocket-client>=1.8.0",
-    "letta-client>=0.1.100",
     "duckduckgo-mcp-server>=0.1.1",
     "gradio-client>=2.0.2",
     "python-docx>=1.1.2",
@@ -60,6 +56,11 @@ bilibili = [
 manga = [
     "manga-ocr>=0.1.14",
 ]
+dev = [
+    "pytest>=8.0.0",
+    "pre-commit>=4.1.0",
+    "ruff>=0.8.6",
+]
 
 [tool.pixi.project]
 channels = ["conda-forge"]
@@ -69,8 +70,7 @@ platforms = ["win-64", "linux-64"]
 open-assistant = { path = ".", editable = true }
 
 [tool.pixi.dependencies]
-cudnn = ">=8.0,<9"
-cudatoolkit = ">=11.0,<12"
+cuda-version = ">=12.0,<13"
 
 [tool.ruff]
 target-version = "py310"

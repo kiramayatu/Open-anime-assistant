@@ -99,23 +99,37 @@ class InstallationManager:
         )
 
     def install_pip_dependencies(self):
-        """Install pip dependencies"""
-        # Activate environment first
-        if platform.system().lower() == "windows":
-            activate_cmd = f"call {self.activate_script} {self.env_name}"
-        else:
-            activate_cmd = f"source {self.activate_script} {self.env_name}"
-
-        # Install requirements.txt
-        pip_install_cmd = f"{activate_cmd} && pip install -r requirements.txt"
-        pip_install_cmd += (
-            " && pip install torch torchaudio funasr modelscope huggingface_hub onnx"
+        """Install pip dependencies safely without shell interpolation."""
+        subprocess.run(
+            [
+                str(self.conda_executable),
+                "run",
+                "-n",
+                self.env_name,
+                "pip",
+                "install",
+                "-r",
+                "requirements.txt",
+            ],
+            check=True,
         )
-
-        if platform.system().lower() == "windows":
-            subprocess.run(pip_install_cmd, shell=True, check=True)
-        else:
-            subprocess.run(["bash", "-c", pip_install_cmd], check=True)
+        subprocess.run(
+            [
+                str(self.conda_executable),
+                "run",
+                "-n",
+                self.env_name,
+                "pip",
+                "install",
+                "torch",
+                "torchaudio",
+                "funasr",
+                "modelscope",
+                "huggingface_hub",
+                "onnx",
+            ],
+            check=True,
+        )
 
     def check_environment(self):
         """Check if 'open-assistant' environment exists and install if not"""

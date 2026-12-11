@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSettings {
     #[serde(default)]
@@ -23,19 +23,6 @@ pub struct DesktopSettings {
     pub hotkeys: HotkeySettings,
 }
 
-impl Default for DesktopSettings {
-    fn default() -> Self {
-        Self {
-            connection: ConnectionSettings::default(),
-            companion: CompanionSettings::default(),
-            bubble: BubbleSettings::default(),
-            screen_read: ScreenReadSettings::default(),
-            stealth: StealthSettings::default(),
-            hotkeys: HotkeySettings::default(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionSettings {
@@ -49,23 +36,18 @@ impl Default for ConnectionSettings {
         Self {
             server_url: "http://127.0.0.1:12393".to_string(),
             auto_start_backend: false,
-            accept_self_signed_tls: true,
+            accept_self_signed_tls: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum AvatarMode {
+    #[default]
     ChibiSprite,
     CompactLive2d,
     FullLive2d,
-}
-
-impl Default for AvatarMode {
-    fn default() -> Self {
-        Self::ChibiSprite
-    }
 }
 
 fn default_afk_sleep_secs() -> u32 {

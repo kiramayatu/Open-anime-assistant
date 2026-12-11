@@ -149,8 +149,20 @@ def optimize_image_to_webp(
         return out.getvalue(), w, h
 
 
+def _ocr_module_enabled() -> bool:
+    try:
+        from ..resource_manager import get_resource_manager
+
+        return get_resource_manager().is_enabled("ocr")
+    except Exception:
+        return True
+
+
 def _get_rapidocr():
     global _RAPIDOCR_INSTANCE
+    if not _ocr_module_enabled():
+        _RAPIDOCR_INSTANCE = None
+        return None
     if _RAPIDOCR_INSTANCE is not None:
         return _RAPIDOCR_INSTANCE
     with _OCR_LOCK:
@@ -163,6 +175,10 @@ def _get_rapidocr():
 
 def _get_manga_ocr():
     global _MANGA_OCR_INSTANCE, _MANGA_OCR_CHECKED
+    if not _ocr_module_enabled():
+        _MANGA_OCR_INSTANCE = None
+        _MANGA_OCR_CHECKED = False
+        return None
     if _MANGA_OCR_CHECKED:
         return _MANGA_OCR_INSTANCE
     with _OCR_LOCK:

@@ -125,6 +125,13 @@ def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
     @router.post("/api/proactive/speak", dependencies=[Depends(_verify_proactive_api_key)])
     async def proactive_speak_webhook(request: Request):
         """Authenticated webhook for n8n / external automations to trigger spoken reminders."""
+        from .resource_manager import get_resource_manager
+
+        if not get_resource_manager().is_enabled("proactive"):
+            raise HTTPException(
+                status_code=403,
+                detail="Proactive Reminders & Webhooks module is disabled in Resource Manager.",
+            )
         import re as _re
         import time as _time
 
@@ -695,6 +702,13 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
         compress_images: bool = Form(True),
     ):
         """Upload one or more work docs/images, compress images to WebP, and run Document/OCR extraction."""
+        from .resource_manager import get_resource_manager
+
+        if not get_resource_manager().is_enabled("documents"):
+            raise HTTPException(
+                status_code=403,
+                detail="Document & Office Tools module is disabled in Resource Manager.",
+            )
         import mimetypes
 
         if len(files) > 25:
@@ -2136,14 +2150,18 @@ def init_webtool_routes(default_context_cache: ServiceContext) -> APIRouter:
     ):
         """Synthesize (and disk-cache) a short desktop companion voice reaction via the active TTS engine."""
         expected_api_key = _normalize_api_key(default_context_cache.system_config.api_key)
-        if expected_api_key:
-            provided = _normalize_api_key(auth.credentials if auth else None)
-            if not auth or not secrets.compare_digest(provided, expected_api_key):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid or Missing API Key",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
+        if not expected_api_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Server API key is not configured",
+            )
+        provided = _normalize_api_key(auth.credentials if auth else None)
+        if not auth or not secrets.compare_digest(provided, expected_api_key):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or Missing API Key",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
         if not default_context_cache.tts_engine:
             raise HTTPException(
@@ -2252,6 +2270,22 @@ def init_webtool_routes(default_context_cache: ServiceContext) -> APIRouter:
             shutil.copyfile(audio_path, cached_dst)
             try:
                 os.remove(audio_path)
+            except OSError:
+                pass
+            # Cap reaction disk cache to the 100 most recent files
+            try:
+                entries = [
+                    os.path.join(cache_dir, f)
+                    for f in os.listdir(cache_dir)
+                    if os.path.isfile(os.path.join(cache_dir, f))
+                ]
+                if len(entries) > 100:
+                    entries.sort(key=os.path.getmtime)
+                    for stale in entries[:-100]:
+                        try:
+                            os.remove(stale)
+                        except OSError:
+                            pass
             except OSError:
                 pass
 

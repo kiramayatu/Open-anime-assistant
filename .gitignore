@@ -110,6 +110,7 @@ certs/
 data/
 n8n_data/
 desktop/target/
+desktop/assets/sprites/*/
 desktop/assets/sprites/frames/
 desktop/assets/sprites/*_512.png
 desktop/assets/sprites/walk_base_512.png

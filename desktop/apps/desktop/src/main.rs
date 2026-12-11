@@ -165,7 +165,7 @@ fn current_work_area(app: &AppHandle) -> WorkArea {
         if let Ok(cfg) = state.settings.lock() {
             if let Some(idx) = cfg.companion.monitor_index {
                 if let Some(m) = monitors.get(idx) {
-                    return m.work_area.clone();
+                    return m.work_area;
                 }
             }
         }
@@ -174,7 +174,7 @@ fn current_work_area(app: &AppHandle) -> WorkArea {
         .iter()
         .find(|m| m.primary)
         .or_else(|| monitors.first())
-        .map(|m| m.work_area.clone())
+        .map(|m| m.work_area)
         .unwrap_or_default()
 }
 
@@ -187,7 +187,7 @@ fn work_area_for_point(app: &AppHandle, x: f64, y: f64) -> WorkArea {
             && y >= wa.y as f64
             && y <= (wa.y + wa.height) as f64
         {
-            return wa.clone();
+            return *wa;
         }
     }
     current_work_area(app)
@@ -404,19 +404,27 @@ fn open_studio_window(_app: &AppHandle, state: &AppState) -> tauri::Result<()> {
     let cfg = state.settings.lock().unwrap().clone();
     let api_key = state.store.load_api_key();
     let base = cfg.connection.server_url.trim().trim_end_matches('/');
-    let url = if api_key.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}/?api_key={api_key}")
+    let mut parsed = match url::Url::parse(base) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => {
+            tracing::warn!("Refusing to open invalid or non-HTTP(S) Studio URL");
+            return Ok(());
+        }
     };
+    if !api_key.is_empty() {
+        parsed.query_pairs_mut().append_pair("api_key", api_key.trim());
+    }
+    let url = parsed.to_string();
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
+        // Use rundll32 FileProtocolHandler instead of `cmd /C start` so shell metacharacters
+        // like `&` in URLs/query strings cannot be interpreted as shell commands.
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &url])
             .spawn();
     }
     #[cfg(target_os = "macos")]

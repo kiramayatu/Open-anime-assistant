@@ -30,8 +30,35 @@ pub struct ImageAttachment {
     pub mime_type: String,
 }
 
-/// Convert `http(s)://host:port` into `ws(s)://host:port/client-ws` (with optional `?token=...`).
-pub fn build_ws_url(server_url: &str, api_key: &str) -> Result<String, String> {
+/// Only permit self-signed TLS certificates when explicitly enabled AND targeting localhost or private LAN.
+fn allow_invalid_certs_for(server_url: &str, accept_self_signed_tls: bool) -> bool {
+    if !accept_self_signed_tls {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(server_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        return a == 10
+            || (a == 192 && b == 168)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 100 && (64..=127).contains(&b));
+    }
+    false
+}
+
+/// Convert `http(s)://host:port` into `ws(s)://host:port/client-ws`.
+/// Authentication is sent via the first JSON frame (`{"type":"auth","api_key":...}`)
+/// so secrets are never leaked in URLs or server access logs.
+pub fn build_ws_url(server_url: &str, _api_key: &str) -> Result<String, String> {
     let trimmed = server_url.trim().trim_end_matches('/');
     let mut parsed = Url::parse(trimmed).map_err(|e| format!("Invalid server URL: {e}"))?;
     let ws_scheme = match parsed.scheme() {
@@ -43,12 +70,7 @@ pub fn build_ws_url(server_url: &str, api_key: &str) -> Result<String, String> {
         .set_scheme(ws_scheme)
         .map_err(|_| "Failed to switch URL scheme to ws/wss".to_string())?;
     parsed.set_path("/client-ws");
-    let key = api_key.trim();
-    if !key.is_empty() {
-        parsed.query_pairs_mut().clear().append_pair("api_key", key);
-    } else {
-        parsed.set_query(None);
-    }
+    parsed.set_query(None);
     Ok(parsed.to_string())
 }
 
@@ -75,7 +97,10 @@ pub async fn test_connection(config: &ClientConfig) -> ConnectionTestResult {
     let start = Instant::now();
 
     let client = match reqwest::Client::builder()
-        .danger_accept_invalid_certs(config.accept_self_signed_tls)
+        .danger_accept_invalid_certs(allow_invalid_certs_for(
+            &config.server_url,
+            config.accept_self_signed_tls,
+        ))
         .timeout(Duration::from_secs(6))
         .build()
     {
@@ -148,7 +173,10 @@ pub async fn synthesize_reaction_audio(
     let url = format!("{base}/api/tts/reaction");
 
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(config.accept_self_signed_tls)
+        .danger_accept_invalid_certs(allow_invalid_certs_for(
+            &config.server_url,
+            config.accept_self_signed_tls,
+        ))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
@@ -192,15 +220,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_ws_and_wss_urls_with_token() {
+    fn builds_ws_and_wss_urls_without_secret_query_param() {
         assert_eq!(
             build_ws_url("http://127.0.0.1:12393/", "").unwrap(),
             "ws://127.0.0.1:12393/client-ws"
         );
         assert_eq!(
             build_ws_url("https://192.168.0.10:12393", "olv_abc").unwrap(),
-            "wss://192.168.0.10:12393/client-ws?api_key=olv_abc"
+            "wss://192.168.0.10:12393/client-ws"
         );
+        assert!(allow_invalid_certs_for("https://127.0.0.1:12393", true));
+        assert!(allow_invalid_certs_for("https://192.168.1.5:12393", true));
+        assert!(!allow_invalid_certs_for("https://example.com", true));
+        assert!(!allow_invalid_certs_for("https://127.0.0.1:12393", false));
     }
 
     #[test]

@@ -11,6 +11,7 @@ const btnLiveWatch = document.getElementById("btn-live-watch");
 
 const state = {
   settings: null,
+  apiKey: "",
   wsUrl: "ws://127.0.0.1:12393/client-ws",
   ws: null,
   reconnectTimer: null,
@@ -107,6 +108,11 @@ function connectWs() {
     ws.onopen = () => {
       if (state.ws !== ws) return;
       state.streamingEl = null;
+      if (state.apiKey) {
+        try {
+          ws.send(JSON.stringify({ type: "auth", api_key: state.apiKey }));
+        } catch (_) {}
+      }
       connDot.className = "dot online";
       connDot.title = "Connected";
       if (state.pendingProactiveMsg) {
@@ -526,6 +532,7 @@ async function init() {
       const boot = await invoke("desktop_bootstrap");
       applySettings(boot.settings);
       updateStealthBadge(boot.stealth);
+      if (boot.apiKey) state.apiKey = boot.apiKey;
       if (boot.wsUrl) state.wsUrl = boot.wsUrl;
     } catch (_) {}
   }
@@ -535,7 +542,13 @@ async function init() {
     listen("desktop:trigger-screen-capture", () => triggerScreenCapture(null));
     listen("desktop:screen-captured", (ev) => sendScreenPayloadToWs(ev.payload));
     listen("desktop:proactive-speak", (ev) => sendProactiveSpeakToWs(ev.payload));
-    listen("desktop:ws-url-updated", (ev) => {
+    listen("desktop:ws-url-updated", async (ev) => {
+      if (invoke) {
+        try {
+          const freshKey = await invoke("api_key_get");
+          if (typeof freshKey === "string") state.apiKey = freshKey;
+        } catch (_) {}
+      }
       if (typeof ev.payload === "string" && ev.payload) {
         state.wsUrl = ev.payload;
         connectWs();

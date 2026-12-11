@@ -628,6 +628,12 @@ class ServiceContext:
 
     def init_translate(self, translator_config: TranslatorConfig) -> None:
         """Initialize or update the translation engine based on the configuration."""
+        from .resource_manager import get_resource_manager
+
+        if not get_resource_manager().is_enabled("translation"):
+            logger.info("Translation disabled by Resource Manager.")
+            self.translate_engine = None
+            return
 
         if not translator_config.translate_audio:
             logger.debug("Translation is disabled.")
