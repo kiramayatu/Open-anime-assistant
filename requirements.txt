@@ -8,9 +8,7 @@ duckduckgo-mcp-server==0.7.0
     # via open-assistant (pyproject.toml)
 edge-tts==7.4.2
     # via open-assistant (pyproject.toml)
-fastapi==0.162.5 ; python_full_version < '3.11'
-    # via open-assistant (pyproject.toml)
-fastapi==0.168.0 ; python_full_version >= '3.11'
+fastapi==0.168.0
     # via open-assistant (pyproject.toml)
 gradio-client==2.7.2
     # via open-assistant (pyproject.toml)
