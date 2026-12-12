@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "oa-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "reqwest 0.12.28",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "oa-os"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "oa-pet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "oa-settings"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "serde",
@@ -2425,13 +2425,15 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-anime-assistant-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "oa-client",
  "oa-os",
  "oa-pet",
  "oa-settings",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",

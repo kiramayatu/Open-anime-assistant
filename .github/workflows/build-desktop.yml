@@ -43,6 +43,28 @@ jobs:
       - name: Install Tauri CLI v2
         run: cargo install tauri-cli --version "^2" --locked
 
+      - name: Sync release tag version into Cargo.toml and tauri.conf.json
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        shell: bash
+        env:
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, sys
+          ref = os.environ.get("RELEASE_REF_NAME", "")
+          ver = ref.removeprefix("desktop-v")
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", ver):
+              print(f"Invalid semver tag: {ref!r}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Syncing desktop version to {ver}")
+          cargo = pathlib.Path("desktop/Cargo.toml")
+          cargo.write_text(re.sub(r'(?m)^version = "[^"]+"', f'version = "{ver}"', cargo.read_text(), count=1))
+          conf = pathlib.Path("desktop/apps/desktop/tauri.conf.json")
+          data = json.loads(conf.read_text())
+          data["version"] = ver
+          conf.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
       - name: Build Tauri Release Bundle
         working-directory: desktop/apps/desktop
         run: cargo tauri build --bundles ${{ matrix.bundles }}

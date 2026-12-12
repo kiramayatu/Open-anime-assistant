@@ -515,7 +515,10 @@ document.getElementById("btn-screen").addEventListener("click", () => triggerScr
 document.getElementById("btn-studio").addEventListener("click", () => invoke?.("studio_open"));
 document.getElementById("btn-settings").addEventListener("click", () => invoke?.("settings_open"));
 document.getElementById("btn-attach").addEventListener("click", () => invoke?.("studio_open"));
-document.getElementById("btn-voice").addEventListener("click", () => invoke?.("studio_open"));
+document.getElementById("btn-voice").addEventListener("click", () => {
+  if (pttState.active) stopPushToTalk();
+  else startPushToTalk();
+});
 document.getElementById("btn-close").addEventListener("click", () => invoke?.("bubble_close"));
 document.getElementById("btn-reset").addEventListener("click", () => {
   bubbleMessages.innerHTML = "";
@@ -525,6 +528,203 @@ document.getElementById("btn-reset").addEventListener("click", () => {
   }
   appendMessage("system", "Started a fresh chat session.");
 });
+
+// ---------------------------------------------------------------------------
+// Phase 3: Global Push-to-Talk Microphone Streaming (16 kHz PCM over WS)
+// ---------------------------------------------------------------------------
+const pttState = {
+  active: false,
+  stream: null,
+  audioCtx: null,
+  processor: null,
+  source: null,
+};
+
+function downsampleTo16k(float32Buf, inputSampleRate) {
+  if (inputSampleRate === 16000) return Array.from(float32Buf);
+  const ratio = inputSampleRate / 16000;
+  const newLen = Math.max(1, Math.round(float32Buf.length / ratio));
+  const out = new Array(newLen);
+  for (let i = 0; i < newLen; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(float32Buf.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += float32Buf[j];
+      count++;
+    }
+    out[i] = count > 0 ? sum / count : 0;
+  }
+  return out;
+}
+
+async function startPushToTalk() {
+  if (pttState.active) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    appendMessage("system", "Push-to-Talk requires an active backend connection.");
+    invoke?.("ptt_reset").catch(() => {});
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const audioCtx = new AudioCtx();
+    const source = audioCtx.createMediaStreamSource(stream);
+    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    processor.onaudioprocess = (ev) => {
+      if (!pttState.active || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      const pcm16k = downsampleTo16k(input, audioCtx.sampleRate);
+      state.ws.send(JSON.stringify({ type: "mic-audio-data", audio: pcm16k }));
+    };
+    source.connect(processor);
+    processor.connect(audioCtx.destination);
+    pttState.active = true;
+    pttState.stream = stream;
+    pttState.audioCtx = audioCtx;
+    pttState.processor = processor;
+    pttState.source = source;
+    const voiceBtn = document.getElementById("btn-voice");
+    if (voiceBtn) voiceBtn.textContent = "🔴";
+  } catch (err) {
+    appendMessage("system", `Microphone unavailable: ${err}`);
+    invoke?.("ptt_reset").catch(() => {});
+  }
+}
+
+function stopPushToTalk() {
+  if (!pttState.active) return;
+  pttState.active = false;
+  invoke?.("ptt_reset").catch(() => {});
+  try { pttState.processor?.disconnect(); } catch (_) {}
+  try { pttState.source?.disconnect(); } catch (_) {}
+  try { pttState.stream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  try { pttState.audioCtx?.close(); } catch (_) {}
+  pttState.processor = null;
+  pttState.source = null;
+  pttState.stream = null;
+  pttState.audioCtx = null;
+  const voiceBtn = document.getElementById("btn-voice");
+  if (voiceBtn) voiceBtn.textContent = "🎤";
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify({ type: "mic-audio-end" }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Screen Region Translation Card
+// ---------------------------------------------------------------------------
+function renderRegionTranslation(payload) {
+  if (!payload || payload.ok === false) {
+    appendMessage("system", payload?.error || "Region translation failed.");
+    return;
+  }
+  const el = document.createElement("div");
+  el.className = "msg assistant";
+  const orig = (payload.original_text || "").trim();
+  const trans = (payload.translated_text || "").trim();
+
+  const header = document.createElement("div");
+  header.style.cssText = "font-size:11px;opacity:0.75;margin-bottom:4px;font-weight:600;";
+  header.textContent = `🌐 Screen Translation (${payload.target_lang || "English"})`;
+  el.appendChild(header);
+
+  if (orig) {
+    const origEl = document.createElement("div");
+    origEl.style.cssText = "font-size:12px;opacity:0.72;margin-bottom:6px;white-space:pre-wrap;";
+    origEl.textContent = orig;
+    el.appendChild(origEl);
+  }
+
+  const transEl = document.createElement("div");
+  transEl.style.cssText = "white-space:pre-wrap;font-weight:500;";
+  transEl.textContent = trans || "(No readable text found)";
+  el.appendChild(transEl);
+
+  if (trans) {
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;gap:6px;margin-top:8px;";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.textContent = "Copy";
+    copyBtn.style.cssText = "font-size:11px;padding:3px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:inherit;cursor:pointer;";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(trans);
+        copyBtn.textContent = "Copied ✓";
+        setTimeout(() => (copyBtn.textContent = "Copy"), 1500);
+      } catch (_) {}
+    });
+
+    const speakBtn = document.createElement("button");
+    speakBtn.type = "button";
+    speakBtn.textContent = "🔊 Read Aloud";
+    speakBtn.style.cssText = copyBtn.style.cssText;
+    speakBtn.addEventListener("click", () => {
+      invoke?.("pet_speak_reaction", { text: trans.slice(0, 160) }).catch(() => {});
+    });
+
+    const pinBtn = document.createElement("button");
+    pinBtn.type = "button";
+    pinBtn.textContent = "📌 Pin & Watch";
+    pinBtn.style.cssText = copyBtn.style.cssText;
+    pinBtn.addEventListener("click", () => {
+      invoke?.("pin_last_region_watch").catch((err) => {
+        appendMessage("system", `Pin & Watch failed: ${err}`);
+      });
+    });
+
+    actions.append(copyBtn, speakBtn, pinBtn);
+    el.appendChild(actions);
+  }
+
+  bubbleMessages.appendChild(el);
+  bubbleMessages.scrollTop = bubbleMessages.scrollHeight;
+}
+
+async function handleDroppedFilePayload(payload) {
+  if (!payload || payload.ok === false) {
+    appendMessage("system", payload?.error || "Could not analyze dropped file.");
+    return;
+  }
+  const fileName = payload.fileName || "dropped_file";
+  appendMessage("user", `📎 Dropped: ${fileName}`);
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    appendMessage("system", "Not connected to backend. Open ⚙ Settings → Connection first.");
+    return;
+  }
+  if (payload.kind === "image" && payload.dataUrl) {
+    const maxEdge = Math.min(state.settings?.screenRead?.maxResolution || 1024, 1280);
+    const compressed = await compressImageDataUrl(payload.dataUrl, maxEdge, 0.82);
+    if (!compressed?.data) {
+      appendMessage("system", "Failed to process dropped image.");
+      return;
+    }
+    state.ws.send(
+      JSON.stringify({
+        type: "text-input",
+        text: `I dropped an image file (${fileName}) onto you. Briefly explain what's in it (and translate any foreign text if visible).`,
+        images: [
+          {
+            source: "screen",
+            data: compressed.data,
+            mime_type: compressed.mime_type,
+          },
+        ],
+      })
+    );
+  } else if (payload.text) {
+    state.ws.send(
+      JSON.stringify({
+        type: "text-input",
+        text: `I dropped the file "${fileName}" onto you. Please summarize the key points or help explain it:\n\n${payload.text}`,
+      })
+    );
+  }
+}
 
 async function init() {
   if (invoke) {
@@ -542,6 +742,41 @@ async function init() {
     listen("desktop:trigger-screen-capture", () => triggerScreenCapture(null));
     listen("desktop:screen-captured", (ev) => sendScreenPayloadToWs(ev.payload));
     listen("desktop:proactive-speak", (ev) => sendProactiveSpeakToWs(ev.payload));
+    listen("desktop:ptt-start", () => startPushToTalk());
+    listen("desktop:ptt-stop", () => stopPushToTalk());
+    listen("desktop:region-translating", (ev) => {
+      const lang = ev.payload?.targetLang || "English";
+      appendMessage("system", `🌐 Translating selected screen region to ${lang}…`);
+    });
+    listen("desktop:region-translated", (ev) => renderRegionTranslation(ev.payload));
+    listen("desktop:file-dropped", (ev) => handleDroppedFilePayload(ev.payload));
+    listen("desktop:switch-character-config", (ev) => {
+      const file = ev.payload?.file;
+      const packName = ev.payload?.packName || file;
+      if (!file) return;
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "switch-config", file }));
+        appendMessage("system", `🎭 Switched persona & voice to ${packName} (${file}).`);
+      } else {
+        appendMessage("system", `🎭 Linked persona "${file}" will apply once connected.`);
+      }
+    });
+    listen("desktop:speak-translation", (ev) => {
+      const txt = ev.payload?.text;
+      if (txt && invoke) invoke("pet_speak_reaction", { text: txt }).catch(() => {});
+    });
+    listen("desktop:break-reminder", (ev) => {
+      const mins = ev.payload?.minutes || 50;
+      appendMessage(
+        "assistant",
+        `💧 You've been active for ${mins} minutes! Take a quick stretch, rest your eyes, and grab a sip of water!`
+      );
+      if (state.settings?.companion?.voiceReactions !== false && invoke) {
+        invoke("pet_speak_reaction", {
+          text: "Time for a quick stretch and some water!",
+        }).catch(() => {});
+      }
+    });
     listen("desktop:ws-url-updated", async (ev) => {
       if (invoke) {
         try {

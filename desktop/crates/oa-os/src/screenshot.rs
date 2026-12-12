@@ -112,6 +112,64 @@ pub fn capture_screen(
     process_captured_bytes(&raw, max_long_edge)
 }
 
+/// Crop a normalized `[0.0..1.0]` rectangle from a `data:image/...;base64,...` screenshot purely in RAM.
+pub fn crop_data_url_region(
+    data_url: &str,
+    nx: f64,
+    ny: f64,
+    nw: f64,
+    nh: f64,
+    max_long_edge: u32,
+) -> Result<CapturedScreen, String> {
+    let b64 = data_url
+        .split_once(",")
+        .map(|(_, b)| b)
+        .unwrap_or(data_url)
+        .trim();
+    let raw = BASE64
+        .decode(b64)
+        .map_err(|e| format!("Invalid base64 screenshot: {e}"))?;
+    let img = image::load_from_memory(&raw)
+        .map_err(|e| format!("Failed to decode screenshot for crop: {e}"))?;
+
+    let w = img.width();
+    let h = img.height();
+    let cx = ((nx.clamp(0.0, 1.0) * f64::from(w)).floor() as u32).min(w.saturating_sub(1));
+    let cy = ((ny.clamp(0.0, 1.0) * f64::from(h)).floor() as u32).min(h.saturating_sub(1));
+    let cw = ((nw.clamp(0.0, 1.0) * f64::from(w)).round() as u32)
+        .max(16)
+        .min(w.saturating_sub(cx));
+    let ch = ((nh.clamp(0.0, 1.0) * f64::from(h)).round() as u32)
+        .max(16)
+        .min(h.saturating_sub(cy));
+
+    let cropped = img.crop_imm(cx, cy, cw, ch);
+    let dhash = compute_dhash(&cropped);
+    let (tw, th) = fit_dimensions(cropped.width(), cropped.height(), max_long_edge.clamp(320, 2048));
+    let resized = if tw != cropped.width() || th != cropped.height() {
+        cropped.resize_exact(tw, th, FilterType::Triangle)
+    } else {
+        cropped
+    };
+
+    let mut out = Cursor::new(Vec::new());
+    resized
+        .write_to(&mut out, ImageFormat::Png)
+        .map_err(|e| format!("Failed to encode cropped PNG: {e}"))?;
+    let bytes = out.into_inner();
+    let byte_len = bytes.len();
+    let out_url = format!("data:image/png;base64,{}", BASE64.encode(&bytes));
+
+    Ok(CapturedScreen {
+        mime_type: "image/png".to_string(),
+        data_url: out_url,
+        width: resized.width(),
+        height: resized.height(),
+        byte_len,
+        dhash,
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn capture_raw_png_bytes(region: Option<CaptureRegion>) -> Result<Vec<u8>, String> {
     use std::fs;
@@ -255,6 +313,15 @@ mod tests {
         // Shifted bright/dark boundary -> changed
         let b = process_captured_bytes(&make_png(2560, 1440, 400), 1280).unwrap();
         assert!(is_screen_changed(Some(a.dhash), b.dhash, 4));
+    }
+
+    #[test]
+    fn crops_normalized_region_in_ram() {
+        let full = process_captured_bytes(&make_png(1000, 500, 500), 1280).unwrap();
+        let cropped = crop_data_url_region(&full.data_url, 0.25, 0.2, 0.5, 0.4, 1280).unwrap();
+        assert_eq!(cropped.width, 500);
+        assert_eq!(cropped.height, 200);
+        assert!(cropped.data_url.starts_with("data:image/png;base64,"));
     }
 }
 

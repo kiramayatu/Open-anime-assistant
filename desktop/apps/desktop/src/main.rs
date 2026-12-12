@@ -13,14 +13,17 @@ use oa_os::backend::{find_backend_root, is_local_server_url, BackendProcess};
 use oa_os::foreground::{read_active_window, read_running_apps, ActiveWindowInfo};
 use oa_os::media::{read_now_playing, NowPlayingInfo};
 use oa_os::scheduler::is_screen_read_due;
-use oa_os::screenshot::{capture_screen, is_screen_changed, CaptureRegion, CapturedScreen};
+use oa_os::screenshot::{
+    capture_screen, crop_data_url_region, is_screen_changed, CaptureRegion, CapturedScreen,
+};
 use oa_os::stealth::{detect_active_meeting_or_screenshare, StealthController, StealthStatus};
 use oa_pet::bubble::BubbleState;
 use oa_pet::walker::{WalkerState, WorkArea};
 use oa_settings::{DesktopSettings, SettingsStore};
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -43,6 +46,16 @@ struct AppState {
     last_context_sig: Mutex<String>,
     last_screen_run: Mutex<Option<DateTime<Local>>>,
     screen_cache: Mutex<VecDeque<CachedScreenEntry>>,
+    frozen_snip: Mutex<Option<String>>,
+    snip_mode: Mutex<String>,
+    snip_monitor_region: Mutex<Option<CaptureRegion>>,
+    last_snip_region: Mutex<Option<CaptureRegion>>,
+    pin_watch_gen: Arc<AtomicU64>,
+    pin_watch_active: Arc<AtomicBool>,
+    pin_watch_paused: Arc<AtomicBool>,
+    pin_watch_last: Mutex<Option<serde_json::Value>>,
+    ptt_active: Mutex<bool>,
+    active_streak_secs: Mutex<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -368,6 +381,36 @@ fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<()> {
 
     let _ = win.set_ignore_cursor_events(false);
     let _ = win.set_position(LogicalPosition::new(init_x as f64, init_y as f64));
+    let app_for_drop = app.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::DragDrop(dd) = event {
+            match dd {
+                tauri::DragDropEvent::Enter { .. } | tauri::DragDropEvent::Over { .. } => {
+                    let _ = app_for_drop.emit("desktop:file-drag-hover", true);
+                }
+                tauri::DragDropEvent::Leave => {
+                    let _ = app_for_drop.emit("desktop:file-drag-hover", false);
+                }
+                tauri::DragDropEvent::Drop { paths, .. } => {
+                    let _ = app_for_drop.emit("desktop:file-drag-hover", false);
+                    if let Some(first) = paths.first().cloned() {
+                        let handle = app_for_drop.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = handle_dropped_file_path(&handle, first).await {
+                                tracing::warn!("Dropped file handling failed: {err}");
+                                let _ = ensure_bubble_window(&handle, true);
+                                let _ = handle.emit(
+                                    "desktop:file-dropped",
+                                    serde_json::json!({ "ok": false, "error": err }),
+                                );
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
     if let Some(state) = app.try_state::<AppState>() {
         if state.stealth.lock().unwrap().is_active() {
             let _ = win.set_content_protected(true);
@@ -548,6 +591,424 @@ fn pet_sprite_inventory(state: State<'_, AppState>) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
+const SPRITE_SLOTS: [&str; 7] = ["idle", "walk", "sit", "talk", "sleep", "drag", "fall"];
+
+fn user_sprite_packs_dir(store: &SettingsStore) -> std::path::PathBuf {
+    store.settings_path().with_file_name("sprite_packs")
+}
+
+fn locate_builtin_sprites_dir() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("desktop").join("assets").join("sprites"));
+        candidates.push(cwd.join("assets").join("sprites"));
+        if let Some(p) = cwd.parent() {
+            candidates.push(p.join("desktop").join("assets").join("sprites"));
+            candidates.push(p.join("assets").join("sprites"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            candidates.push(ancestor.join("assets").join("sprites"));
+            candidates.push(ancestor.join("desktop").join("assets").join("sprites"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn find_pose_file_in_dir(dir: &std::path::Path, slot: &str) -> Option<std::path::PathBuf> {
+    let patterns = [
+        format!("{slot}_animated.webp"),
+        format!("{slot}_animated.gif"),
+        format!("{slot}.webp"),
+        format!("{slot}.gif"),
+        format!("{slot}.png"),
+    ];
+    for name in patterns {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn encode_sprite_data_url(path: &std::path::Path) -> Result<String, String> {
+    use base64::Engine as _;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() > 12 * 1024 * 1024 {
+        return Err("Sprite image exceeds 12 MB limit.".to_string());
+    }
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        _ => "application/octet-stream",
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
+}
+
+fn humanize_pack_name(raw: &str) -> String {
+    raw.split(['_', '-'])
+        .filter(|s| !s.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sanitize_pack_id(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "custom_pack".to_string()
+    } else {
+        trimmed
+    }
+}
+
+struct DiscoveredSpritePack {
+    id: String,
+    display_name: String,
+    source: &'static str,
+    dir: std::path::PathBuf,
+    poses: std::collections::HashMap<String, std::path::PathBuf>,
+}
+
+fn discover_sprite_packs(store: &SettingsStore) -> Vec<DiscoveredSpritePack> {
+    let mut packs = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    if let Some(root) = locate_builtin_sprites_dir() {
+        // 1. Root directory itself (Hana Default)
+        let mut root_poses = std::collections::HashMap::new();
+        for slot in SPRITE_SLOTS {
+            if let Some(p) = find_pose_file_in_dir(&root, slot) {
+                root_poses.insert(slot.to_string(), p);
+            }
+        }
+        if !root_poses.is_empty() {
+            seen_ids.insert("hana_default".to_string());
+            packs.push(DiscoveredSpritePack {
+                id: "hana_default".to_string(),
+                display_name: "Hana (Default)".to_string(),
+                source: "builtin",
+                dir: root.clone(),
+                poses: root_poses,
+            });
+        }
+
+        // 2. Subfolders under desktop/assets/sprites/ (e.g. isekaijoucho_sunflower)
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let mut subdirs: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for sub in subdirs {
+                let Some(name) = sub.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("frames") || name.starts_with('.') {
+                    continue;
+                }
+                let mut poses = std::collections::HashMap::new();
+                for slot in SPRITE_SLOTS {
+                    if let Some(p) = find_pose_file_in_dir(&sub, slot) {
+                        poses.insert(slot.to_string(), p);
+                    }
+                }
+                if !poses.is_empty() {
+                    let id = sanitize_pack_id(name);
+                    if seen_ids.insert(id.clone()) {
+                        packs.push(DiscoveredSpritePack {
+                            id,
+                            display_name: humanize_pack_name(name),
+                            source: "local",
+                            dir: sub,
+                            poses,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. User-imported packs in <config_dir>/sprite_packs/
+    let user_dir = user_sprite_packs_dir(store);
+    if let Ok(entries) = std::fs::read_dir(&user_dir) {
+        let mut subdirs: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            let Some(name) = sub.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let mut poses = std::collections::HashMap::new();
+            for slot in SPRITE_SLOTS {
+                if let Some(p) = find_pose_file_in_dir(&sub, slot) {
+                    poses.insert(slot.to_string(), p);
+                }
+            }
+            if !poses.is_empty() {
+                let id = format!("user_{}", sanitize_pack_id(name));
+                if seen_ids.insert(id.clone()) {
+                    packs.push(DiscoveredSpritePack {
+                        id,
+                        display_name: humanize_pack_name(name),
+                        source: "imported",
+                        dir: sub,
+                        poses,
+                    });
+                }
+            }
+        }
+    }
+
+    packs
+}
+
+#[tauri::command]
+fn pet_list_sprite_packs(state: State<'_, AppState>) -> serde_json::Value {
+    let (active_pack, persona_map) = state
+        .settings
+        .lock()
+        .map(|s| {
+            (
+                s.companion.sprite_pack.clone(),
+                s.companion.sprite_pack_personas.clone(),
+            )
+        })
+        .unwrap_or_default();
+    let packs = discover_sprite_packs(&state.store);
+    let items: Vec<serde_json::Value> = packs
+        .into_iter()
+        .map(|p| {
+            let preview_path = p
+                .poses
+                .get("idle")
+                .or_else(|| p.poses.values().next());
+            let preview_url = preview_path
+                .and_then(|path| encode_sprite_data_url(path).ok())
+                .unwrap_or_default();
+            let mut pose_names: Vec<String> = p.poses.keys().cloned().collect();
+            pose_names.sort();
+            let linked_persona = persona_map.get(&p.id).cloned().unwrap_or_default();
+            serde_json::json!({
+                "id": p.id,
+                "displayName": p.display_name,
+                "source": p.source,
+                "path": p.dir.to_string_lossy(),
+                "poseCount": p.poses.len(),
+                "poses": pose_names,
+                "previewDataUrl": preview_url,
+                "active": p.id == active_pack,
+                "linkedPersona": linked_persona,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items)
+}
+
+#[tauri::command]
+fn pet_set_sprite_pack_persona(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pack_id: String,
+    conf_file: String,
+) -> Result<(), String> {
+    let clean_pack = pack_id.trim().to_string();
+    let clean_conf = conf_file.trim().to_string();
+    if let Ok(mut cfg) = state.settings.lock() {
+        if clean_conf.is_empty() {
+            cfg.companion.sprite_pack_personas.remove(&clean_pack);
+        } else {
+            cfg.companion
+                .sprite_pack_personas
+                .insert(clean_pack, clean_conf);
+        }
+        state.store.save(&cfg).map_err(|e| e.to_string())?;
+        let _ = app.emit("desktop:settings-updated", &*cfg);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn backend_list_character_configs(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let cfg = state.settings.lock().unwrap().clone();
+    let api_key = state.store.load_api_key();
+    let base = cfg.connection.server_url.trim().trim_end_matches('/').to_string();
+    let accept_invalid = cfg.connection.accept_self_signed_tls && is_local_server_url(&base);
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(accept_invalid)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client.get(format!("{base}/api/characters/configs"));
+    if !api_key.trim().is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch character configs: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Backend returned HTTP {}", resp.status()));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Invalid character config response: {e}"))
+}
+
+#[tauri::command]
+fn pet_apply_sprite_pack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pack_id: String,
+) -> Result<serde_json::Value, String> {
+    let packs = discover_sprite_packs(&state.store);
+    let pack = packs
+        .into_iter()
+        .find(|p| p.id == pack_id)
+        .ok_or_else(|| format!("Sprite pack '{pack_id}' not found."))?;
+
+    let mut meta = read_sprite_meta(&state.store);
+    let mut applied = 0usize;
+
+    for slot in SPRITE_SLOTS {
+        let dest = custom_sprite_path(&state.store, Some(slot));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if let Some(src_path) = pack.poses.get(slot) {
+            let data_url = encode_sprite_data_url(src_path)?;
+            std::fs::write(&dest, &data_url).map_err(|e| e.to_string())?;
+            let fname = src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(slot)
+                .to_string();
+            meta.insert(slot.to_string(), format!("{}/{}", pack.display_name, fname));
+            let _ = app.emit(
+                "desktop:custom-sprite-updated",
+                serde_json::json!({ "slot": slot, "dataUrl": data_url }),
+            );
+            applied += 1;
+        } else {
+            let _ = std::fs::remove_file(&dest);
+            meta.remove(slot);
+            let _ = app.emit(
+                "desktop:custom-sprite-updated",
+                serde_json::json!({ "slot": slot, "dataUrl": "" }),
+            );
+        }
+    }
+    write_sprite_meta(&state.store, &meta);
+
+    // Persist selected pack ID in settings and auto-switch linked backend persona if configured
+    let mut linked_persona = String::new();
+    if let Ok(mut cfg) = state.settings.lock() {
+        cfg.companion.sprite_pack = pack.id.clone();
+        if let Some(p_file) = cfg.companion.sprite_pack_personas.get(&pack.id) {
+            linked_persona = p_file.trim().to_string();
+        }
+        let _ = state.store.save(&cfg);
+        let _ = app.emit("desktop:settings-updated", &*cfg);
+    }
+
+    if !linked_persona.is_empty() {
+        let _ = ensure_bubble_window(&app, false);
+        let _ = app.emit(
+            "desktop:switch-character-config",
+            serde_json::json!({ "file": linked_persona, "packName": pack.display_name }),
+        );
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "packId": pack.id,
+        "displayName": pack.display_name,
+        "appliedPoses": applied,
+        "linkedPersona": linked_persona,
+    }))
+}
+
+#[tauri::command]
+fn pet_import_sprite_pack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pack_name: String,
+    files: std::collections::HashMap<String, String>,
+) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    let clean_name = sanitize_pack_id(&pack_name);
+    let target_dir = user_sprite_packs_dir(&state.store).join(&clean_name);
+    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+
+    let mut saved = 0usize;
+    for (slot, data_url) in &files {
+        if !SPRITE_SLOTS.contains(&slot.as_str()) {
+            continue;
+        }
+        let Some((header, b64)) = data_url.split_once(",") else {
+            continue;
+        };
+        let ext = if header.contains("image/webp") {
+            "webp"
+        } else if header.contains("image/gif") {
+            "gif"
+        } else if header.contains("image/png") {
+            "png"
+        } else {
+            continue;
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("Invalid base64 for {slot}: {e}"))?;
+        if bytes.len() > 12 * 1024 * 1024 {
+            return Err(format!("Sprite '{slot}' exceeds 12 MB limit."));
+        }
+        let dest = target_dir.join(format!("{slot}_animated.{ext}"));
+        std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+        saved += 1;
+    }
+
+    if saved == 0 {
+        let _ = std::fs::remove_dir_all(&target_dir);
+        return Err("No valid sprite files (idle/walk/sit/talk/sleep/drag/fall) found in folder.".to_string());
+    }
+
+    let pack_id = format!("user_{clean_name}");
+    pet_apply_sprite_pack(app, state, pack_id)
+}
+
 #[tauri::command]
 fn os_idle_seconds() -> u64 {
     oa_os::idle::system_idle_seconds()
@@ -703,6 +1164,57 @@ fn sync_autostart_and_shortcuts(app: &AppHandle, cfg: &DesktopSettings) {
             if event.state == ShortcutState::Pressed {
                 if let Some(state) = app.try_state::<AppState>() {
                     let _ = stealth_boss_toggle(app.clone(), state);
+                }
+            }
+        });
+    }
+
+    let translate_hk = cfg.hotkeys.translate_region.trim().to_string();
+    if !translate_hk.is_empty() {
+        let _ = gs.on_shortcut(translate_hk.as_str(), |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = trigger_region_translate_internal(&handle).await {
+                        tracing::warn!("Region translate hotkey failed: {err}");
+                    }
+                });
+            }
+        });
+    }
+
+    let ptt_hk = cfg.hotkeys.push_to_talk.trim().to_string();
+    let ptt_mode = cfg.hotkeys.push_to_talk_mode.clone();
+    if !ptt_hk.is_empty() {
+        let _ = gs.on_shortcut(ptt_hk.as_str(), move |app, _shortcut, event| {
+            let _ = ensure_overlay_window(app);
+            let _ = ensure_bubble_window(app, false);
+            if ptt_mode == "hold" {
+                match event.state {
+                    ShortcutState::Pressed => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            *state.ptt_active.lock().unwrap() = true;
+                        }
+                        let _ = app.emit("desktop:ptt-start", ());
+                    }
+                    ShortcutState::Released => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            *state.ptt_active.lock().unwrap() = false;
+                        }
+                        let _ = app.emit("desktop:ptt-stop", ());
+                    }
+                }
+            } else if event.state == ShortcutState::Pressed {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let mut active = state.ptt_active.lock().unwrap();
+                    *active = !*active;
+                    let is_on = *active;
+                    drop(active);
+                    if is_on {
+                        let _ = app.emit("desktop:ptt-start", ());
+                    } else {
+                        let _ = app.emit("desktop:ptt-stop", ());
+                    }
                 }
             }
         });
@@ -1098,6 +1610,825 @@ fn app_quit(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2: Screen Region Translator (Snip Overlay -> RAM Crop -> Backend)
+// ---------------------------------------------------------------------------
+async fn trigger_region_translate_internal_with_mode(
+    app: &AppHandle,
+    mode: &str,
+) -> Result<(), String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("AppState unavailable".to_string());
+    };
+    let region = cursor_monitor_region(app);
+    let captured = tokio::task::spawn_blocking(move || capture_screen(2560, region))
+        .await
+        .map_err(|e| format!("Capture task failed: {e}"))??;
+
+    *state.frozen_snip.lock().unwrap() = Some(captured.data_url);
+    *state.snip_mode.lock().unwrap() = mode.to_string();
+    *state.snip_monitor_region.lock().unwrap() = region;
+
+    // Close existing snip window if any
+    if let Some(existing) = app.get_webview_window("snip") {
+        let _ = existing.close();
+    }
+
+    let (x, y, w, h) = cursor_monitor_logical_rect(app);
+
+    let win = WebviewWindowBuilder::new(app, "snip", WebviewUrl::App("snip/index.html".into()))
+        .title("Screen Region Translator")
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .position(x, y)
+        .inner_size(w, h)
+        .build()
+        .map_err(|e| format!("Failed to open snip overlay: {e}"))?;
+    let app_for_cleanup = app.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Some(st) = app_for_cleanup.try_state::<AppState>() {
+                *st.frozen_snip.lock().unwrap() = None;
+            }
+        }
+    });
+    let _ = win.set_focus();
+    Ok(())
+}
+
+async fn trigger_region_translate_internal(app: &AppHandle) -> Result<(), String> {
+    trigger_region_translate_internal_with_mode(app, "once").await
+}
+
+/// Return logical `(x, y, width, height)` for the monitor currently under the cursor (HiDPI-safe).
+fn cursor_monitor_logical_rect(app: &AppHandle) -> (f64, f64, f64, f64) {
+    let to_logical = |mon: &tauri::Monitor| -> (f64, f64, f64, f64) {
+        let scale = mon.scale_factor().max(0.5);
+        let pos = mon.position();
+        let size = mon.size();
+        (
+            f64::from(pos.x) / scale,
+            f64::from(pos.y) / scale,
+            f64::from(size.width) / scale,
+            f64::from(size.height) / scale,
+        )
+    };
+    if let (Ok(cursor), Ok(mons)) = (app.cursor_position(), app.available_monitors()) {
+        let cx = cursor.x.round() as i32;
+        let cy = cursor.y.round() as i32;
+        for mon in &mons {
+            let pos = mon.position();
+            let size = mon.size();
+            if cx >= pos.x
+                && cx < pos.x + size.width as i32
+                && cy >= pos.y
+                && cy < pos.y + size.height as i32
+            {
+                return to_logical(mon);
+            }
+        }
+    }
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        return to_logical(&mon);
+    }
+    let wa = current_work_area(app);
+    (
+        f64::from(wa.x),
+        f64::from(wa.y),
+        f64::from(wa.width),
+        f64::from(wa.height),
+    )
+}
+
+#[tauri::command]
+fn ptt_reset(app: AppHandle, state: State<'_, AppState>) {
+    *state.ptt_active.lock().unwrap() = false;
+    let _ = app.emit("desktop:ptt-stop", ());
+}
+
+#[tauri::command]
+async fn start_region_translate(app: AppHandle) -> Result<(), String> {
+    trigger_region_translate_internal(&app).await
+}
+
+#[tauri::command]
+fn snip_get_frozen_screenshot(state: State<'_, AppState>) -> String {
+    state
+        .frozen_snip
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn snip_get_session(state: State<'_, AppState>) -> serde_json::Value {
+    let data_url = state
+        .frozen_snip
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_default();
+    let mode = state.snip_mode.lock().unwrap().clone();
+    serde_json::json!({ "dataUrl": data_url, "mode": mode })
+}
+
+#[tauri::command]
+async fn start_pin_watch_region(app: AppHandle) -> Result<(), String> {
+    trigger_region_translate_internal_with_mode(&app, "watch").await
+}
+
+fn compute_physical_subregion(
+    mon: Option<CaptureRegion>,
+    nx: f64,
+    ny: f64,
+    nw: f64,
+    nh: f64,
+) -> Option<CaptureRegion> {
+    let base = mon?;
+    let rx = base.x + (nx.clamp(0.0, 1.0) * f64::from(base.width)).floor() as i32;
+    let ry = base.y + (ny.clamp(0.0, 1.0) * f64::from(base.height)).floor() as i32;
+    let rw = ((nw.clamp(0.0, 1.0) * f64::from(base.width)).round() as u32)
+        .max(24)
+        .min(base.width.saturating_sub((rx - base.x).max(0) as u32));
+    let rh = ((nh.clamp(0.0, 1.0) * f64::from(base.height)).round() as u32)
+        .max(24)
+        .min(base.height.saturating_sub((ry - base.y).max(0) as u32));
+    Some(CaptureRegion {
+        x: rx,
+        y: ry,
+        width: rw,
+        height: rh,
+    })
+}
+
+fn ensure_subtitle_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("subtitle") {
+        let _ = win.show();
+        return Ok(());
+    }
+    let (mx, my, mw, mh) = cursor_monitor_logical_rect(app);
+    let sub_w = 560.0_f64.min(mw - 40.0).max(320.0);
+    let sub_h = 128.0_f64;
+    let sx = mx + (mw - sub_w) * 0.5;
+    let sy = my + mh - sub_h - 68.0;
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        "subtitle",
+        WebviewUrl::App("subtitle/index.html".into()),
+    )
+    .title("Live Screen Subtitles")
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(true)
+    .shadow(false)
+    .position(sx, sy)
+    .inner_size(sub_w, sub_h)
+    .build()
+    .map_err(|e| format!("Failed to open subtitle window: {e}"))?;
+
+    let app_stop = app.clone();
+    win.on_window_event(move |ev| {
+        if matches!(ev, tauri::WindowEvent::Destroyed) {
+            if let Some(st) = app_stop.try_state::<AppState>() {
+                st.pin_watch_gen.fetch_add(1, Ordering::SeqCst);
+                st.pin_watch_active.store(false, Ordering::SeqCst);
+            }
+        }
+    });
+    Ok(())
+}
+
+fn start_pin_watch_loop(app: AppHandle, region: CaptureRegion) -> Result<(), String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("AppState unavailable".to_string());
+    };
+    let my_gen = state.pin_watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.pin_watch_active.store(true, Ordering::SeqCst);
+    state.pin_watch_paused.store(false, Ordering::SeqCst);
+    *state.last_snip_region.lock().unwrap() = Some(region);
+
+    ensure_subtitle_window(&app)?;
+
+    let gen_ref = Arc::clone(&state.pin_watch_gen);
+    let active_ref = Arc::clone(&state.pin_watch_active);
+    let paused_ref = Arc::clone(&state.pin_watch_paused);
+
+    tauri::async_runtime::spawn(async move {
+        let mut prev_hash: Option<u64> = None;
+        let mut ticker = tokio::time::interval(Duration::from_millis(1800));
+        loop {
+            ticker.tick().await;
+            if gen_ref.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
+            if paused_ref.load(Ordering::SeqCst) {
+                continue;
+            }
+            let Some(st) = app.try_state::<AppState>() else {
+                break;
+            };
+            if st.stealth.lock().unwrap().is_active() {
+                continue;
+            }
+            let idle_s = tokio::task::spawn_blocking(os_idle_seconds)
+                .await
+                .unwrap_or(0);
+            if idle_s > 180 {
+                continue;
+            }
+
+            let cap = tokio::task::spawn_blocking(move || capture_screen(1024, Some(region)))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            let Some(frame) = cap else {
+                continue;
+            };
+            if !is_screen_changed(prev_hash, frame.dhash, 3) {
+                continue;
+            }
+            prev_hash = Some(frame.dhash);
+
+            let cfg = st.settings.lock().unwrap().clone();
+            let api_key = st.store.load_api_key();
+            let base = cfg.connection.server_url.trim().trim_end_matches('/').to_string();
+            let target_lang = cfg.screen_read.translate_target_lang.clone();
+
+            let _ = app.emit(
+                "desktop:subtitle-updated",
+                serde_json::json!({ "status": "translating", "targetLang": target_lang }),
+            );
+
+            let accept_invalid = cfg.connection.accept_self_signed_tls && is_local_server_url(&base);
+            let Ok(client) = reqwest::Client::builder()
+                .danger_accept_invalid_certs(accept_invalid)
+                .timeout(Duration::from_secs(60))
+                .build()
+            else {
+                continue;
+            };
+
+            let mut req = client
+                .post(format!("{base}/api/translate/region"))
+                .json(&serde_json::json!({
+                    "image_data_url": frame.data_url,
+                    "target_lang": target_lang,
+                }));
+            if !api_key.trim().is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+            }
+
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if gen_ref.load(Ordering::SeqCst) != my_gen {
+                            break;
+                        }
+                        let payload = serde_json::json!({
+                            "status": "ok",
+                            "originalText": json.get("original_text").and_then(|v| v.as_str()).unwrap_or(""),
+                            "translatedText": json.get("translated_text").and_then(|v| v.as_str()).unwrap_or(""),
+                            "targetLang": target_lang,
+                        });
+                        *st.pin_watch_last.lock().unwrap() = Some(payload.clone());
+                        let _ = app.emit("desktop:subtitle-updated", &payload);
+                    }
+                }
+                Ok(resp) => {
+                    let _ = app.emit(
+                        "desktop:subtitle-updated",
+                        serde_json::json!({
+                            "status": "error",
+                            "error": format!("Backend HTTP {}", resp.status()),
+                        }),
+                    );
+                }
+                Err(e) => {
+                    let _ = app.emit(
+                        "desktop:subtitle-updated",
+                        serde_json::json!({
+                            "status": "error",
+                            "error": format!("Translation request failed: {e}"),
+                        }),
+                    );
+                }
+            }
+        }
+        if gen_ref.load(Ordering::SeqCst) == my_gen {
+            active_ref.store(false, Ordering::SeqCst);
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn submit_pin_watch_region(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    nx: f64,
+    ny: f64,
+    nw: f64,
+    nh: f64,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("snip") {
+        let _ = win.close();
+    }
+    *state.frozen_snip.lock().unwrap() = None;
+    let mon = *state.snip_monitor_region.lock().unwrap();
+    let sub = compute_physical_subregion(mon, nx, ny, nw, nh)
+        .ok_or_else(|| "Could not determine monitor bounds for pinned watch region.".to_string())?;
+    start_pin_watch_loop(app, sub)
+}
+
+#[tauri::command]
+fn pin_last_region_watch(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let reg = (*state.last_snip_region.lock().unwrap())
+        .ok_or_else(|| "No recent snipped region to pin.".to_string())?;
+    start_pin_watch_loop(app, reg)
+}
+
+#[tauri::command]
+fn set_pin_watch_paused(app: AppHandle, state: State<'_, AppState>, paused: bool) {
+    state.pin_watch_paused.store(paused, Ordering::SeqCst);
+    if paused {
+        let _ = app.emit(
+            "desktop:subtitle-updated",
+            serde_json::json!({ "status": "paused" }),
+        );
+    }
+}
+
+#[tauri::command]
+fn stop_pin_watch(app: AppHandle, state: State<'_, AppState>) {
+    state.pin_watch_gen.fetch_add(1, Ordering::SeqCst);
+    state.pin_watch_active.store(false, Ordering::SeqCst);
+    state.pin_watch_paused.store(false, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("subtitle") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
+fn pin_watch_status(state: State<'_, AppState>) -> serde_json::Value {
+    serde_json::json!({
+        "active": state.pin_watch_active.load(Ordering::SeqCst),
+        "paused": state.pin_watch_paused.load(Ordering::SeqCst),
+        "lastPayload": state.pin_watch_last.lock().unwrap().clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Feature 3: Drag-and-Drop File Analysis onto Desktop Companion
+// ---------------------------------------------------------------------------
+async fn handle_dropped_file_path(
+    app: &AppHandle,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("AppState unavailable".to_string());
+    };
+    if !path.is_file() {
+        return Err("Please drop a single file (folders are imported via Settings → Animations).".to_string());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dropped_file")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read file: {e}"))?;
+    if bytes.len() > 10 * 1024 * 1024 {
+        return Err("Dropped file exceeds 10 MB limit.".to_string());
+    }
+
+    let _ = ensure_bubble_window(app, true);
+
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "image/jpeg",
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let data_url = format!("data:{mime};base64,{b64}");
+        let _ = app.emit(
+            "desktop:file-dropped",
+            serde_json::json!({
+                "ok": true,
+                "kind": "image",
+                "fileName": file_name,
+                "dataUrl": data_url,
+            }),
+        );
+        return Ok(());
+    }
+
+    if matches!(
+        ext.as_str(),
+        "txt" | "md" | "py" | "rs" | "js" | "ts" | "tsx" | "jsx" | "json" | "yaml" | "yml"
+            | "toml" | "html" | "css" | "log" | "csv" | "sh" | "sql" | "xml"
+    ) {
+        let raw_text = String::from_utf8_lossy(&bytes);
+        let clipped: String = raw_text.chars().take(12000).collect();
+        let _ = app.emit(
+            "desktop:file-dropped",
+            serde_json::json!({
+                "ok": true,
+                "kind": "text",
+                "fileName": file_name,
+                "text": clipped,
+            }),
+        );
+        return Ok(());
+    }
+
+    // Office / PDF documents -> backend POST /api/analyze/document
+    let cfg = state.settings.lock().unwrap().clone();
+    let api_key = state.store.load_api_key();
+    let base = cfg.connection.server_url.trim().trim_end_matches('/').to_string();
+    let accept_invalid = cfg.connection.accept_self_signed_tls && is_local_server_url(&base);
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(accept_invalid)
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let mut req = client
+        .post(format!("{base}/api/analyze/document"))
+        .json(&serde_json::json!({
+            "filename": file_name,
+            "data_base64": b64,
+        }));
+    if !api_key.trim().is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Document upload failed: {e}"))?;
+    if !resp.status().is_success() {
+        let detail = resp.text().await.unwrap_or_default();
+        return Err(format!("Could not extract document: {detail}"));
+    }
+    let parsed: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid document analysis response: {e}"))?;
+    let extracted = parsed
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let _ = app.emit(
+        "desktop:file-dropped",
+        serde_json::json!({
+            "ok": true,
+            "kind": "document",
+            "fileName": file_name,
+            "text": extracted,
+        }),
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Feature 4: Glass Right-Click Quick Action Menu
+// ---------------------------------------------------------------------------
+#[tauri::command]
+fn quickmenu_open(app: AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("quickmenu") {
+        let _ = existing.close();
+    }
+    let (mx, my, mw, mh) = cursor_monitor_logical_rect(&app);
+    let menu_w = 228.0_f64;
+    let menu_h = 370.0_f64;
+
+    // Position near the cursor (converted to logical coords) clamped inside the monitor
+    let (mut px, mut py) = (mx + mw - menu_w - 24.0, my + mh - menu_h - 80.0);
+    if let (Ok(cursor), Ok(mons)) = (app.cursor_position(), app.available_monitors()) {
+        let cx = cursor.x.round() as i32;
+        let cy = cursor.y.round() as i32;
+        let scale = mons
+            .iter()
+            .find(|m| {
+                let p = m.position();
+                let s = m.size();
+                cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
+            })
+            .map(|m| m.scale_factor().max(0.5))
+            .unwrap_or(1.0);
+        px = (cursor.x / scale) - menu_w * 0.5;
+        py = (cursor.y / scale) - menu_h - 10.0;
+    }
+    px = px.clamp(mx + 8.0, (mx + mw - menu_w - 8.0).max(mx + 8.0));
+    py = py.clamp(my + 8.0, (my + mh - menu_h - 8.0).max(my + 8.0));
+
+    let win = WebviewWindowBuilder::new(
+        &app,
+        "quickmenu",
+        WebviewUrl::App("quickmenu/index.html".into()),
+    )
+    .title("Quick Actions")
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .position(px, py)
+    .inner_size(menu_w, menu_h)
+    .build()
+    .map_err(|e| format!("Failed to open quick menu: {e}"))?;
+    let _ = win.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+fn quickmenu_close(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("quickmenu") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
+fn ptt_toggle_command(app: AppHandle, state: State<'_, AppState>) {
+    let _ = ensure_overlay_window(&app);
+    let _ = ensure_bubble_window(&app, false);
+    let mut active = state.ptt_active.lock().unwrap();
+    *active = !*active;
+    let is_on = *active;
+    drop(active);
+    if is_on {
+        let _ = app.emit("desktop:ptt-start", ());
+    } else {
+        let _ = app.emit("desktop:ptt-stop", ());
+    }
+}
+
+#[tauri::command]
+fn trigger_screen_ask_now(app: AppHandle) {
+    let _ = ensure_overlay_window(&app);
+    let _ = ensure_bubble_window(&app, true);
+    let _ = app.emit("desktop:trigger-screen-capture", ());
+}
+
+#[tauri::command]
+fn snip_cancel(app: AppHandle, state: State<'_, AppState>) {
+    *state.frozen_snip.lock().unwrap() = None;
+    if let Some(win) = app.get_webview_window("snip") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
+async fn submit_region_translate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    nx: f64,
+    ny: f64,
+    nw: f64,
+    nh: f64,
+) -> Result<serde_json::Value, String> {
+    if let Some(win) = app.get_webview_window("snip") {
+        let _ = win.close();
+    }
+    let full_url = state
+        .frozen_snip
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| "No frozen screenshot available.".to_string())?;
+
+    let mon = *state.snip_monitor_region.lock().unwrap();
+    if let Some(sub) = compute_physical_subregion(mon, nx, ny, nw, nh) {
+        *state.last_snip_region.lock().unwrap() = Some(sub);
+    }
+
+    let cropped = tokio::task::spawn_blocking(move || {
+        crop_data_url_region(&full_url, nx, ny, nw, nh, 1280)
+    })
+    .await
+    .map_err(|e| format!("Crop task failed: {e}"))??;
+
+    let cfg = state.settings.lock().unwrap().clone();
+    let api_key = state.store.load_api_key();
+    let base = cfg.connection.server_url.trim().trim_end_matches('/').to_string();
+    let target_lang = cfg.screen_read.translate_target_lang.clone();
+    let read_aloud = cfg.screen_read.translate_read_aloud;
+
+    let _ = ensure_bubble_window(&app, true);
+    let _ = app.emit(
+        "desktop:region-translating",
+        serde_json::json!({ "targetLang": target_lang }),
+    );
+
+    let accept_invalid = cfg.connection.accept_self_signed_tls
+        && is_local_server_url(&base);
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(accept_invalid)
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut req = client
+        .post(format!("{base}/api/translate/region"))
+        .json(&serde_json::json!({
+            "image_data_url": cropped.data_url,
+            "target_lang": target_lang,
+        }));
+    if !api_key.trim().is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Translation request failed: {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let detail = resp.text().await.unwrap_or_default();
+        let err_msg = format!("Translation error ({code}): {detail}");
+        let _ = app.emit(
+            "desktop:region-translated",
+            serde_json::json!({ "ok": false, "error": err_msg }),
+        );
+        return Err(err_msg);
+    }
+
+    let payload: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid translation response: {e}"))?;
+
+    let _ = app.emit("desktop:region-translated", &payload);
+
+    if read_aloud {
+        if let Some(text) = payload.get("translated_text").and_then(|v| v.as_str()) {
+            let short: String = text.chars().take(160).collect();
+            if !short.trim().is_empty() {
+                let _ = app.emit(
+                    "desktop:speak-translation",
+                    serde_json::json!({ "text": short }),
+                );
+            }
+        }
+    }
+
+    Ok(payload)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: In-App Update Checker & External URL Opener
+// ---------------------------------------------------------------------------
+const GITHUB_RELEASES_API: &str =
+    "https://api.github.com/repos/kiramayatu/Open-anime-assistant/releases";
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("desktop-v")
+        .trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    match (parse_semver_tuple(current), parse_semver_tuple(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<serde_json::Value, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(format!("open-anime-assistant-desktop/{current}"))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get(GITHUB_RELEASES_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+
+    let releases: Vec<serde_json::Value> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GitHub releases response: {e}"))?;
+
+    // Prefer latest non-draft, non-prerelease `desktop-v*` tag; fallback to any non-draft release
+    let chosen = releases
+        .iter()
+        .find(|r| {
+            !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+                && !r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+                && r.get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .map(|t| t.starts_with("desktop-v"))
+                    .unwrap_or(false)
+        })
+        .or_else(|| {
+            releases.iter().find(|r| {
+                !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && !r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+            })
+        });
+
+    let Some(rel) = chosen else {
+        return Ok(serde_json::json!({
+            "currentVersion": current,
+            "latestVersion": current,
+            "updateAvailable": false,
+            "releaseName": "",
+            "releaseUrl": "",
+        }));
+    };
+
+    let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+    let latest_clean = tag
+        .trim_start_matches("desktop-v")
+        .trim_start_matches('v')
+        .to_string();
+    let release_name = rel
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(tag)
+        .to_string();
+    let raw_url = rel
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let release_url = if raw_url.starts_with("https://github.com/kiramayatu/Open-anime-assistant/") {
+        raw_url.to_string()
+    } else {
+        String::new()
+    };
+    let update_available = is_newer_semver(&current, tag);
+
+    Ok(serde_json::json!({
+        "currentVersion": current,
+        "latestVersion": latest_clean,
+        "updateAvailable": update_available,
+        "releaseName": release_name,
+        "releaseUrl": release_url,
+    }))
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(url.trim())
+        .map_err(|_| "Invalid URL".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Only https URLs are allowed.".to_string());
+    }
+    let clean = parsed.to_string();
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&clean).spawn();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &clean])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&clean).spawn();
+    }
+    Ok(())
+}
+
 fn spawn_background_scheduler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         // Wait for hidden Bubble Chat WebSocket bridge to initialize before first scheduled tick
@@ -1311,6 +2642,33 @@ fn spawn_background_scheduler(app: AppHandle) {
                     }
                 }
             }
+            // 4. Phase 4 Break / Stretch Buddy (tracks continuous non-AFK active time)
+            {
+                let cfg_break = state.settings.lock().unwrap().companion.break_reminder_minutes;
+                let stealth_on = state.stealth.lock().unwrap().is_active();
+                if cfg_break > 0 && !stealth_on {
+                    let idle_s = tokio::task::spawn_blocking(os_idle_seconds)
+                        .await
+                        .unwrap_or(0);
+                    let mut streak = state.active_streak_secs.lock().unwrap();
+                    if idle_s >= 120 {
+                        *streak = 0;
+                    } else {
+                        *streak = streak.saturating_add(5);
+                        if *streak >= u64::from(cfg_break) * 60 {
+                            *streak = 0;
+                            drop(streak);
+                            let _ = ensure_bubble_window(&app, true);
+                            let _ = app.emit(
+                                "desktop:break-reminder",
+                                serde_json::json!({ "minutes": cfg_break }),
+                            );
+                        }
+                    }
+                } else {
+                    *state.active_streak_secs.lock().unwrap() = 0;
+                }
+            }
         }
     });
 }
@@ -1318,6 +2676,8 @@ fn spawn_background_scheduler(app: AppHandle) {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle_bubble = MenuItem::with_id(app, "toggle_bubble", "Toggle Bubble Chat", true, None::<&str>)?;
     let capture_screen = MenuItem::with_id(app, "capture_screen", "Capture Screen & Ask Hana", true, None::<&str>)?;
+    let translate_region = MenuItem::with_id(app, "translate_region", "Snip & Translate Screen Region", true, None::<&str>)?;
+    let pin_watch = MenuItem::with_id(app, "pin_watch", "Pin & Watch Live Subtitles", true, None::<&str>)?;
     let open_studio = MenuItem::with_id(app, "open_studio", "Open Web App in Browser", true, None::<&str>)?;
     let toggle_walk = MenuItem::with_id(app, "toggle_walk", "Toggle Walk Mode", true, None::<&str>)?;
     let stealth_30 = MenuItem::with_id(app, "stealth_30", "Arm Stealth Mode (30 min)", true, None::<&str>)?;
@@ -1332,6 +2692,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         &[
             &toggle_bubble,
             &capture_screen,
+            &translate_region,
+            &pin_watch,
             &open_studio,
             &toggle_walk,
             &sep,
@@ -1359,6 +2721,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "capture_screen" => {
                 let _ = ensure_overlay_window(app);
                 let _ = app.emit("desktop:trigger-screen-capture", ());
+            }
+            "translate_region" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = trigger_region_translate_internal(&handle).await;
+                });
+            }
+            "pin_watch" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = trigger_region_translate_internal_with_mode(&handle, "watch").await;
+                });
             }
             "open_studio" => {
                 let state = app.state::<AppState>();
@@ -1454,6 +2828,16 @@ fn main() {
             last_context_sig: Mutex::new(String::new()),
             last_screen_run: Mutex::new(None),
             screen_cache: Mutex::new(VecDeque::new()),
+            frozen_snip: Mutex::new(None),
+            snip_mode: Mutex::new("once".to_string()),
+            snip_monitor_region: Mutex::new(None),
+            last_snip_region: Mutex::new(None),
+            pin_watch_gen: Arc::new(AtomicU64::new(0)),
+            pin_watch_active: Arc::new(AtomicBool::new(false)),
+            pin_watch_paused: Arc::new(AtomicBool::new(false)),
+            pin_watch_last: Mutex::new(None),
+            ptt_active: Mutex::new(false),
+            active_streak_secs: Mutex::new(0),
         })
         .invoke_handler(tauri::generate_handler![
             desktop_bootstrap,
@@ -1466,6 +2850,25 @@ fn main() {
             screen_cache_get,
             screen_cache_clear,
             proactive_trigger_now,
+            start_region_translate,
+            start_pin_watch_region,
+            snip_get_frozen_screenshot,
+            snip_get_session,
+            snip_cancel,
+            submit_region_translate,
+            submit_pin_watch_region,
+            pin_last_region_watch,
+            set_pin_watch_paused,
+            stop_pin_watch,
+            pin_watch_status,
+            quickmenu_open,
+            quickmenu_close,
+            ptt_toggle_command,
+            trigger_screen_ask_now,
+            ptt_reset,
+            get_app_version,
+            check_for_updates,
+            open_external_url,
             os_now_playing,
             stealth_status,
             stealth_arm,
@@ -1478,6 +2881,11 @@ fn main() {
             pet_save_custom_sprite,
             pet_load_custom_sprite,
             pet_sprite_inventory,
+            pet_list_sprite_packs,
+            pet_apply_sprite_pack,
+            pet_import_sprite_pack,
+            pet_set_sprite_pack_persona,
+            backend_list_character_configs,
             os_idle_seconds,
             os_list_monitors,
             pet_set_speaking,
@@ -1506,4 +2914,25 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Open Anime Assistant desktop app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_and_humanizes_sprite_pack_names() {
+        assert_eq!(sanitize_pack_id("../Isekaijoucho Sunflower!"), "isekaijoucho_sunflower");
+        assert_eq!(sanitize_pack_id("   "), "custom_pack");
+        assert_eq!(humanize_pack_name("isekaijoucho_sunflower"), "Isekaijoucho Sunflower");
+    }
+
+    #[test]
+    fn compares_desktop_release_semver_tags() {
+        assert_eq!(parse_semver_tuple("desktop-v0.2.1"), Some((0, 2, 1)));
+        assert_eq!(parse_semver_tuple("v1.0.0-beta.1"), Some((1, 0, 0)));
+        assert!(is_newer_semver("0.1.0", "desktop-v0.2.0"));
+        assert!(!is_newer_semver("0.2.0", "desktop-v0.2.0"));
+        assert!(!is_newer_semver("0.2.1", "desktop-v0.2.0"));
+    }
 }

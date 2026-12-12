@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Screen Region Translator</title>
+    <link rel="stylesheet" href="snip.css" />
+  </head>
+  <body>
+    <img id="bg-shot" alt="" />
+    <div id="dim-layer"></div>
+    <div id="selection-box"></div>
+    <div id="hint-pill">
+      <span id="hint-text">Drag to select text · Esc or right-click to cancel</span>
+      <div class="mode-switch">
+        <button id="mode-once" type="button" class="active">One-Shot</button>
+        <button id="mode-watch" type="button">📌 Pin &amp; Watch</button>
+      </div>
+    </div>
+    <script src="snip.js"></script>
+  </body>
+</html>

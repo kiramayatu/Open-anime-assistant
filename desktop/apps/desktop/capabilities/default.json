@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for Open Anime Assistant Desktop windows",
-  "windows": ["overlay", "bubble", "settings"],
+  "windows": ["overlay", "bubble", "settings", "snip", "subtitle", "quickmenu"],
   "permissions": [
     "core:default",
     "core:event:default",

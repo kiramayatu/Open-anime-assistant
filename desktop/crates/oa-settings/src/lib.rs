@@ -75,6 +75,14 @@ pub struct CompanionSettings {
     pub voice_reactions: bool,
     #[serde(default)]
     pub monitor_index: Option<usize>,
+    #[serde(default = "default_true")]
+    pub headpat_enabled: bool,
+    #[serde(default = "default_true")]
+    pub music_notes_enabled: bool,
+    #[serde(default)]
+    pub break_reminder_minutes: u32,
+    #[serde(default)]
+    pub sprite_pack_personas: std::collections::HashMap<String, String>,
 }
 
 impl Default for CompanionSettings {
@@ -91,6 +99,10 @@ impl Default for CompanionSettings {
             afk_sleep_secs: default_afk_sleep_secs(),
             voice_reactions: true,
             monitor_index: None,
+            headpat_enabled: true,
+            music_notes_enabled: true,
+            break_reminder_minutes: 0,
+            sprite_pack_personas: std::collections::HashMap::new(),
         }
     }
 }
@@ -119,6 +131,18 @@ fn default_cache_frames() -> u32 {
     3
 }
 
+fn default_translate_lang() -> String {
+    "English".to_string()
+}
+
+fn default_translate_hotkey() -> String {
+    "Alt+T".to_string()
+}
+
+fn default_ptt_mode() -> String {
+    "toggle".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenReadSettings {
@@ -136,6 +160,10 @@ pub struct ScreenReadSettings {
     pub include_running_apps: bool,
     #[serde(default = "default_true")]
     pub include_now_playing: bool,
+    #[serde(default = "default_translate_lang")]
+    pub translate_target_lang: String,
+    #[serde(default)]
+    pub translate_read_aloud: bool,
 }
 
 impl Default for ScreenReadSettings {
@@ -151,6 +179,8 @@ impl Default for ScreenReadSettings {
             cache_frames: default_cache_frames(),
             include_running_apps: true,
             include_now_playing: true,
+            translate_target_lang: default_translate_lang(),
+            translate_read_aloud: false,
         }
     }
 }
@@ -181,6 +211,10 @@ pub struct HotkeySettings {
     pub push_to_talk: String,
     pub boss_key: String,
     pub launch_at_login: bool,
+    #[serde(default = "default_translate_hotkey")]
+    pub translate_region: String,
+    #[serde(default = "default_ptt_mode")]
+    pub push_to_talk_mode: String,
 }
 
 impl Default for HotkeySettings {
@@ -191,6 +225,8 @@ impl Default for HotkeySettings {
             push_to_talk: "Ctrl+Shift+V".to_string(),
             boss_key: "Ctrl+Shift+H".to_string(),
             launch_at_login: false,
+            translate_region: default_translate_hotkey(),
+            push_to_talk_mode: default_ptt_mode(),
         }
     }
 }
@@ -210,12 +246,19 @@ impl DesktopSettings {
         self.companion.scale = self.companion.scale.clamp(0.5, 2.5);
         self.companion.opacity = self.companion.opacity.clamp(0.25, 1.0);
         self.companion.walk_speed = self.companion.walk_speed.clamp(10.0, 220.0);
+        self.companion.break_reminder_minutes = self.companion.break_reminder_minutes.min(240);
         self.bubble.font_size = self.bubble.font_size.clamp(11, 22);
         if !matches!(self.bubble.theme.as_str(), "dark" | "light" | "glass") {
             self.bubble.theme = "glass".to_string();
         }
         self.screen_read.interval_minutes = self.screen_read.interval_minutes.clamp(1, 240);
         self.screen_read.max_resolution = self.screen_read.max_resolution.clamp(640, 2560);
+        if self.screen_read.translate_target_lang.trim().is_empty() {
+            self.screen_read.translate_target_lang = default_translate_lang();
+        }
+        if !matches!(self.hotkeys.push_to_talk_mode.as_str(), "hold" | "toggle") {
+            self.hotkeys.push_to_talk_mode = default_ptt_mode();
+        }
         self.stealth.duration_minutes = self.stealth.duration_minutes.min(480);
     }
 }

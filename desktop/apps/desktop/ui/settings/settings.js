@@ -22,6 +22,11 @@ $("opacity").addEventListener("input", () => {
   $("opacityVal").textContent = $("opacity").value;
 });
 
+let activeSpritePackId = "default-chibi";
+let spritePackPersonas = {};
+let backendCharacterConfigs = [];
+const PROCEDURAL_PACK_IDS = new Set(["default-chibi", "pink-chibi", "neko-chibi"]);
+
 function populate(cfg, apiKey) {
   $("serverUrl").value = cfg.connection.serverUrl;
   $("apiKey").value = apiKey || "";
@@ -29,7 +34,11 @@ function populate(cfg, apiKey) {
   $("autoStartBackend").checked = cfg.connection.autoStartBackend;
 
   $("avatarMode").value = cfg.companion.avatarMode;
-  $("spritePack").value = cfg.companion.spritePack || "default-chibi";
+  activeSpritePackId = cfg.companion.spritePack || "default-chibi";
+  spritePackPersonas = { ...(cfg.companion.spritePackPersonas || {}) };
+  $("spritePack").value = PROCEDURAL_PACK_IDS.has(activeSpritePackId)
+    ? activeSpritePackId
+    : "default-chibi";
   $("monitorIndex").value =
     cfg.companion.monitorIndex === null || cfg.companion.monitorIndex === undefined
       ? ""
@@ -38,6 +47,9 @@ function populate(cfg, apiKey) {
   $("pauseOnHover").checked = cfg.companion.pauseOnHover;
   $("startVisible").checked = cfg.companion.startVisible;
   $("voiceReactions").checked = cfg.companion.voiceReactions !== false;
+  if ($("headpatEnabled")) $("headpatEnabled").checked = cfg.companion.headpatEnabled !== false;
+  if ($("musicNotesEnabled")) $("musicNotesEnabled").checked = cfg.companion.musicNotesEnabled !== false;
+  if ($("breakReminderMinutes")) $("breakReminderMinutes").value = cfg.companion.breakReminderMinutes ?? 0;
   $("walkSpeed").value = cfg.companion.walkSpeed;
   $("walkSpeedVal").textContent = cfg.companion.walkSpeed;
   const sizePx = Math.round(192 * Math.max(0.6, Math.min(2.2, cfg.companion.scale ?? 1.0)));
@@ -63,6 +75,8 @@ function populate(cfg, apiKey) {
   $("skipIfUnchanged").checked = cfg.screenRead.skipIfUnchanged;
   $("windowTitleOnly").checked = cfg.screenRead.windowTitleOnly;
   $("maxResolution").value = cfg.screenRead.maxResolution;
+  if ($("translateTargetLang")) $("translateTargetLang").value = cfg.screenRead.translateTargetLang || "English";
+  if ($("translateReadAloud")) $("translateReadAloud").checked = cfg.screenRead.translateReadAloud ?? false;
 
   $("stealthEnabled").checked = cfg.stealth.enabled;
   $("stealthDuration").value = cfg.stealth.durationMinutes;
@@ -70,7 +84,9 @@ function populate(cfg, apiKey) {
 
   $("hkToggleBubble").value = cfg.hotkeys.toggleBubble;
   $("hkCaptureScreen").value = cfg.hotkeys.captureScreen;
+  if ($("hkTranslateRegion")) $("hkTranslateRegion").value = cfg.hotkeys.translateRegion || "Alt+T";
   $("hkPushToTalk").value = cfg.hotkeys.pushToTalk;
+  if ($("hkPushToTalkMode")) $("hkPushToTalkMode").value = cfg.hotkeys.pushToTalkMode || "toggle";
   $("hkBossKey").value = cfg.hotkeys.bossKey;
   $("launchAtLogin").checked = cfg.hotkeys.launchAtLogin;
 }
@@ -84,7 +100,9 @@ function collect() {
     },
     companion: {
       avatarMode: $("avatarMode").value,
-      spritePack: $("spritePack").value || "default-chibi",
+      spritePack: PROCEDURAL_PACK_IDS.has(activeSpritePackId)
+        ? ($("spritePack").value || "default-chibi")
+        : activeSpritePackId,
       scale: Number($("spriteSize").value) / 192,
       opacity: Number($("opacity").value) / 100,
       walkEnabled: $("walkEnabled").checked,
@@ -92,8 +110,12 @@ function collect() {
       pauseOnHover: $("pauseOnHover").checked,
       startVisible: $("startVisible").checked,
       voiceReactions: $("voiceReactions").checked,
+      headpatEnabled: $("headpatEnabled") ? $("headpatEnabled").checked : true,
+      musicNotesEnabled: $("musicNotesEnabled") ? $("musicNotesEnabled").checked : true,
+      breakReminderMinutes: $("breakReminderMinutes") ? Math.max(0, Math.min(240, Number($("breakReminderMinutes").value) || 0)) : 0,
       afkSleepSecs: Math.max(0, Number($("afkSleepSecs").value) || 0),
       monitorIndex: $("monitorIndex").value === "" ? null : Number($("monitorIndex").value),
+      spritePackPersonas: { ...spritePackPersonas },
     },
     bubble: {
       theme: $("bubbleTheme").value,
@@ -112,6 +134,8 @@ function collect() {
       skipIfUnchanged: $("skipIfUnchanged").checked,
       maxResolution: Number($("maxResolution").value) || 1280,
       windowTitleOnly: $("windowTitleOnly").checked,
+      translateTargetLang: ($("translateTargetLang")?.value || "English").trim() || "English",
+      translateReadAloud: $("translateReadAloud") ? $("translateReadAloud").checked : false,
     },
     stealth: {
       enabled: $("stealthEnabled").checked,
@@ -121,7 +145,9 @@ function collect() {
     hotkeys: {
       toggleBubble: $("hkToggleBubble").value.trim(),
       captureScreen: $("hkCaptureScreen").value.trim(),
+      translateRegion: ($("hkTranslateRegion")?.value || "Alt+T").trim() || "Alt+T",
       pushToTalk: $("hkPushToTalk").value.trim(),
+      pushToTalkMode: $("hkPushToTalkMode")?.value || "toggle",
       bossKey: $("hkBossKey").value.trim(),
       launchAtLogin: $("launchAtLogin").checked,
     },
@@ -319,6 +345,240 @@ function renderSpriteInventory(inv) {
   if (pill) pill.textContent = `${activeCount} / ${SPRITE_SLOTS.length} active`;
 }
 
+function renderSpritePacks(packs) {
+  const grid = $("sprite-pack-grid");
+  const statusEl = $("pack-status");
+  if (!grid) return;
+  grid.innerHTML = "";
+
+  if (!Array.isArray(packs) || packs.length === 0) {
+    grid.innerHTML = '<div class="hint">No sprite packs found yet. Click "Import Folder…" to add a folder of animated sprites.</div>';
+    return;
+  }
+
+  for (const pack of packs) {
+    const card = document.createElement("div");
+    card.className = `pack-card${pack.active ? " active" : ""}`;
+
+    const thumb = document.createElement("div");
+    thumb.className = "pack-thumb";
+    if (pack.previewDataUrl) {
+      const img = document.createElement("img");
+      img.src = pack.previewDataUrl;
+      img.alt = pack.displayName;
+      thumb.appendChild(img);
+    } else {
+      thumb.textContent = "✨";
+    }
+
+    const info = document.createElement("div");
+    info.className = "pack-info";
+
+    const name = document.createElement("div");
+    name.className = "pack-name";
+    name.title = pack.path || pack.displayName;
+    name.textContent = pack.displayName;
+
+    const meta = document.createElement("div");
+    meta.className = "pack-meta";
+    meta.textContent = `${pack.poseCount} / 7 poses · ${pack.source}`;
+
+    // Optional persona / voice linking dropdown
+    const personaSelect = document.createElement("select");
+    personaSelect.className = "pack-persona-select";
+    personaSelect.title = "Optionally switch backend persona & voice when applying this sprite pack";
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = "Persona: Visuals Only";
+    personaSelect.appendChild(noneOpt);
+    const seen = new Set([""]);
+    for (const c of backendCharacterConfigs) {
+      const fname = typeof c === "string" ? c : (c.filename || c.file || c.name || "");
+      const label = typeof c === "string" ? c : (c.name || fname);
+      if (!fname || seen.has(fname)) continue;
+      seen.add(fname);
+      const opt = document.createElement("option");
+      opt.value = fname;
+      opt.textContent = `Persona: ${label}`;
+      personaSelect.appendChild(opt);
+    }
+    const curLinked = pack.linkedPersona || spritePackPersonas[pack.id] || "";
+    if (curLinked && !seen.has(curLinked)) {
+      const opt = document.createElement("option");
+      opt.value = curLinked;
+      opt.textContent = `Persona: ${curLinked}`;
+      personaSelect.appendChild(opt);
+    }
+    personaSelect.value = curLinked;
+    personaSelect.addEventListener("change", async () => {
+      const val = personaSelect.value;
+      if (val) spritePackPersonas[pack.id] = val;
+      else delete spritePackPersonas[pack.id];
+      try {
+        await invoke?.("pet_set_sprite_pack_persona", { packId: pack.id, confFile: val });
+        if (statusEl) {
+          statusEl.textContent = val
+            ? `Linked "${pack.displayName}" → ${val}`
+            : `Unlinked persona for "${pack.displayName}"`;
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Could not save persona link: ${err}`;
+      }
+    });
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = pack.active ? "sprite-btn" : "sprite-btn primary";
+    btn.textContent = pack.active ? "Active ✓" : "Apply Pack";
+    btn.addEventListener("click", async () => {
+      if (!invoke) return;
+      btn.disabled = true;
+      btn.textContent = "Applying…";
+      if (statusEl) statusEl.textContent = `Applying ${pack.displayName}…`;
+      try {
+        const res = await invoke("pet_apply_sprite_pack", { packId: pack.id });
+        activeSpritePackId = res.packId || pack.id;
+        const [freshPacks, freshInv] = await Promise.all([
+          invoke("pet_list_sprite_packs"),
+          invoke("pet_sprite_inventory"),
+        ]);
+        renderSpritePacks(freshPacks);
+        renderSpriteInventory(freshInv);
+        if (statusEl) {
+          const personaNote = res.linkedPersona ? ` + persona (${res.linkedPersona})` : "";
+          statusEl.textContent = `Switched to ${res.displayName} (${res.appliedPoses} poses${personaNote}).`;
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Failed to apply pack: ${err}`;
+        btn.disabled = false;
+        btn.textContent = "Apply Pack";
+      }
+    });
+
+    info.append(name, meta, personaSelect, btn);
+    card.append(thumb, info);
+    grid.appendChild(card);
+  }
+}
+
+$("btn-refresh-packs")?.addEventListener("click", async () => {
+  if (!invoke) return;
+  const packs = await invoke("pet_list_sprite_packs").catch(() => []);
+  renderSpritePacks(packs);
+});
+
+$("btn-import-pack")?.addEventListener("click", () => {
+  $("import-pack-input")?.click();
+});
+
+$("import-pack-input")?.addEventListener("change", async (e) => {
+  const fileList = Array.from(e.target.files || []);
+  e.target.value = "";
+  if (!fileList.length || !invoke) return;
+  const statusEl = $("pack-status");
+  if (statusEl) statusEl.textContent = "Reading sprite folder…";
+
+  const firstRel = fileList[0].webkitRelativePath || "";
+  const folderName = firstRel.split("/")[0] || "custom_pack";
+  const slotMap = {};
+
+  const readAsDataUrl = (file) =>
+    new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ""));
+      r.onerror = reject;
+      r.readAsDataURL(file);
+    });
+
+  // Prefer *_animated.webp > *_animated.gif > *.webp > *.png
+  const scoreFile = (name) => {
+    const low = name.toLowerCase();
+    if (low.endsWith("_animated.webp")) return 5;
+    if (low.endsWith("_animated.gif")) return 4;
+    if (low.endsWith(".webp")) return 3;
+    if (low.endsWith(".gif")) return 2;
+    if (low.endsWith(".png")) return 1;
+    return 0;
+  };
+
+  const bestPerSlot = {};
+  for (const file of fileList) {
+    const low = file.name.toLowerCase();
+    const sc = scoreFile(low);
+    if (sc === 0) continue;
+    for (const s of SPRITE_SLOTS) {
+      if (low.startsWith(s.key + "_") || low.startsWith(s.key + ".")) {
+        if (!bestPerSlot[s.key] || sc > bestPerSlot[s.key].sc) {
+          bestPerSlot[s.key] = { file, sc };
+        }
+      }
+    }
+  }
+
+  for (const [slotKey, entry] of Object.entries(bestPerSlot)) {
+    try {
+      slotMap[slotKey] = await readAsDataUrl(entry.file);
+    } catch (_) {}
+  }
+
+  try {
+    const res = await invoke("pet_import_sprite_pack", { packName: folderName, files: slotMap });
+    activeSpritePackId = res.packId || activeSpritePackId;
+    const [freshPacks, freshInv] = await Promise.all([
+      invoke("pet_list_sprite_packs"),
+      invoke("pet_sprite_inventory"),
+    ]);
+    renderSpritePacks(freshPacks);
+    renderSpriteInventory(freshInv);
+    if (statusEl) {
+      statusEl.textContent = `Imported & applied "${res.displayName}" (${res.appliedPoses} poses).`;
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Import failed: ${err}`;
+  }
+});
+
+$("btn-test-translate")?.addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    await invoke("start_region_translate");
+  } catch (err) {
+    const el = $("screen-cache-status");
+    if (el) el.textContent = `Region translator error: ${err}`;
+  }
+});
+
+let latestReleaseUrl = "";
+$("btn-check-updates")?.addEventListener("click", async () => {
+  if (!invoke) return;
+  const stEl = $("update-status");
+  const dlBtn = $("btn-download-update");
+  if (stEl) stEl.textContent = "Checking GitHub Releases…";
+  try {
+    const info = await invoke("check_for_updates");
+    const verLine = $("update-version-line");
+    if (verLine) {
+      verLine.textContent = `Installed: v${info.currentVersion} · Latest: v${info.latestVersion || info.currentVersion}`;
+    }
+    if (info.updateAvailable && info.releaseUrl) {
+      latestReleaseUrl = info.releaseUrl;
+      if (dlBtn) dlBtn.style.display = "inline-flex";
+      if (stEl) stEl.textContent = `Update available: ${info.releaseName || "v" + info.latestVersion}`;
+    } else {
+      if (dlBtn) dlBtn.style.display = "none";
+      if (stEl) stEl.textContent = "You are on the latest version ✓";
+    }
+  } catch (err) {
+    if (stEl) stEl.textContent = `Update check failed: ${err}`;
+  }
+});
+
+$("btn-download-update")?.addEventListener("click", async () => {
+  if (latestReleaseUrl && invoke) {
+    await invoke("open_external_url", { url: latestReleaseUrl }).catch(() => {});
+  }
+});
+
 function renderScreenCacheStatus(snap) {
   const el = $("screen-cache-status");
   if (!el || !snap) return;
@@ -364,14 +624,17 @@ $("btn-open-studio").addEventListener("click", () => {
 
 async function init() {
   if (!invoke) return;
-  const [cfg, key, st, inv, mons, cacheSnap] = await Promise.all([
+  const [cfg, key, st, inv, packs, mons, cacheSnap, charRes] = await Promise.all([
     invoke("settings_get"),
     invoke("api_key_get"),
     invoke("stealth_status"),
     invoke("pet_sprite_inventory"),
+    invoke("pet_list_sprite_packs").catch(() => []),
     invoke("os_list_monitors").catch(() => []),
     invoke("screen_cache_get").catch(() => null),
+    invoke("backend_list_character_configs").catch(() => null),
   ]);
+  backendCharacterConfigs = Array.isArray(charRes?.configs) ? charRes.configs : [];
   const sel = $("monitorIndex");
   if (sel && Array.isArray(mons)) {
     sel.innerHTML = '<option value="">Auto (Drag Between Monitors)</option>';
@@ -384,8 +647,17 @@ async function init() {
   }
   populate(cfg, key);
   renderStealthStatus(st);
+  renderSpritePacks(packs);
   renderSpriteInventory(inv);
   renderScreenCacheStatus(cacheSnap);
+  const verLine = $("update-version-line");
+  if (verLine) {
+    invoke("get_app_version")
+      .then((v) => {
+        verLine.textContent = `Installed: v${v}`;
+      })
+      .catch(() => {});
+  }
 }
 
 init();

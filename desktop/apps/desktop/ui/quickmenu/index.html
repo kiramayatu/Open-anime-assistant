@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Quick Actions</title>
+    <link rel="stylesheet" href="quickmenu.css" />
+  </head>
+  <body>
+    <div id="qm-card" class="qm-card">
+      <div class="qm-title">Quick Actions</div>
+      <button class="qm-item" data-act="bubble"><span>💬</span><span>Toggle Bubble Chat</span></button>
+      <button class="qm-item" data-act="translate"><span>🌐</span><span>Snip &amp; Translate</span></button>
+      <button class="qm-item" id="btn-watch" data-act="watch"><span>📌</span><span id="lbl-watch">Pin &amp; Watch Subtitles</span></button>
+      <button class="qm-item" data-act="ptt"><span>🎤</span><span>Voice (Push-to-Talk)</span></button>
+      <button class="qm-item" data-act="screen"><span>📷</span><span>Capture Screen &amp; Ask</span></button>
+      <div class="qm-sep"></div>
+      <div class="qm-subhead">Switch Character</div>
+      <div id="qm-packs" class="qm-packs"></div>
+      <div class="qm-sep"></div>
+      <button class="qm-item" data-act="walk"><span>🚶</span><span>Toggle Walk / Sit</span></button>
+      <button class="qm-item" id="btn-stealth" data-act="stealth"><span>🕶</span><span id="lbl-stealth">Toggle Stealth Mode</span></button>
+      <button class="qm-item" data-act="settings"><span>⚙</span><span>Desktop Settings…</span></button>
+      <button class="qm-item danger" data-act="quit"><span>✖</span><span>Quit Companion</span></button>
+    </div>
+    <script src="quickmenu.js"></script>
+  </body>
+</html>
+

@@ -334,10 +334,10 @@ petHitbox.addEventListener("mouseleave", () => {
   state.hovering = false;
 });
 
-// Right-click toggles the separate Bubble Chat window
+// Right-click opens the sleek glass Quick Action Menu beside the companion (left-click toggles Bubble Chat)
 petHitbox.addEventListener("contextmenu", (e) => {
   e.preventDefault();
-  invoke?.("bubble_toggle");
+  invoke?.("quickmenu_open").catch(() => invoke?.("bubble_toggle"));
 });
 
 // Left-click toggles the separate Bubble Chat window; press-and-hold (>=320ms) or drag (>12px) grabs & moves her
@@ -668,6 +668,7 @@ async function init() {
         invoke("pet_load_custom_sprite", { slot: "fall" }),
       ]);
       state.apiKey = boot.apiKey || "";
+      state.stealthActive = Boolean(boot.stealth?.active);
       state.customSpriteUrl = customIdleUrl || "";
       state.customWalkSpriteUrl = customWalkUrl || "";
       state.customSitSpriteUrl = customSitUrl || "";
@@ -723,7 +724,24 @@ async function init() {
       state.activeSpriteKind = "";
       applyAvatarMode(state.settings);
     });
+    listen("desktop:ptt-start", () => setPttIndicator(true));
+    listen("desktop:ptt-stop", () => setPttIndicator(false));
+    listen("desktop:stealth-updated", (ev) => {
+      state.stealthActive = Boolean(ev.payload?.active);
+    });
+    listen("desktop:file-drag-hover", (ev) => setDropIndicator(Boolean(ev.payload)));
+    listen("desktop:file-dropped", (ev) => {
+      if (ev.payload?.ok) {
+        state.landSquashTimer = 0.22;
+        if (state.settings?.companion?.voiceReactions !== false && invoke) {
+          invoke("pet_speak_reaction", { text: "Ooh, let me take a look!" }).catch(() => {});
+        }
+      }
+    });
   }
+
+  // Phase 3 & 4: Floating particles (headpat hearts, music notes) + PTT indicator pill
+  setupInteractiveEffects();
 
   // Poll OS-wide keyboard/mouse AFK idle seconds every 2s to auto-trigger sleep!
   if (invoke) {
@@ -752,6 +770,137 @@ async function init() {
   }
 
   requestAnimationFrame(loop);
+}
+
+let pttPillEl = null;
+function setPttIndicator(active) {
+  if (active) {
+    if (!pttPillEl) {
+      pttPillEl = document.createElement("div");
+      pttPillEl.className = "ptt-pill";
+      pttPillEl.textContent = "🎤 Listening…";
+      document.body.appendChild(pttPillEl);
+    }
+    pttPillEl.style.display = "block";
+  } else if (pttPillEl) {
+    pttPillEl.style.display = "none";
+  }
+}
+
+let dropPillEl = null;
+function setDropIndicator(active) {
+  petHitbox.classList.toggle("file-drop-hover", active);
+  if (active) {
+    if (!dropPillEl) {
+      dropPillEl = document.createElement("div");
+      dropPillEl.className = "drop-pill";
+      dropPillEl.textContent = "📎 Drop to ask!";
+      document.body.appendChild(dropPillEl);
+    }
+    dropPillEl.style.display = "block";
+  } else if (dropPillEl) {
+    dropPillEl.style.display = "none";
+  }
+}
+
+function spawnFxParticle(kind, symbol, x, y) {
+  const el = document.createElement("span");
+  el.className = `fx-particle ${kind}`;
+  el.textContent = symbol;
+  el.style.left = `${Math.round(x)}px`;
+  el.style.top = `${Math.round(y)}px`;
+  el.style.setProperty("--fx-dx", `${Math.round((Math.random() - 0.5) * 28)}px`);
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 1650);
+}
+
+function setupInteractiveEffects() {
+  // 1. Headpat / petting detector (rub horizontally over top 38% of sprite or double-click head)
+  let lastPatX = null;
+  let patStroke = 0;
+  let lastPatVoiceTs = 0;
+  let lastHeartTs = 0;
+
+  const triggerHeadpat = (clientX, clientY, forceVoice = false) => {
+    if (state.settings?.companion?.headpatEnabled === false) return;
+    if (state.dragging) return;
+    const now = Date.now();
+    if (now - lastHeartTs > 220) {
+      lastHeartTs = now;
+      const hearts = ["♥", "♡", "💕"];
+      spawnFxParticle("fx-heart", hearts[Math.floor(Math.random() * hearts.length)], clientX - 8, clientY - 10);
+      state.landSquashTimer = 0.18;
+    }
+    if ((forceVoice || patStroke > 160) && now - lastPatVoiceTs > 15000) {
+      lastPatVoiceTs = now;
+      patStroke = 0;
+      if (state.settings?.companion?.voiceReactions !== false && invoke) {
+        const lines = [
+          "Hehe, that feels nice!",
+          "Ehehe, headpats!",
+          "Thank you, that makes me happy!",
+        ];
+        const line = lines[Math.floor(Math.random() * lines.length)];
+        invoke("pet_speak_reaction", { text: line }).catch(() => {});
+      }
+    }
+  };
+
+  window.addEventListener("mousemove", (e) => {
+    if (state.dragging || e.buttons !== 0) {
+      lastPatX = null;
+      patStroke = 0;
+      return;
+    }
+    const inHeadZone = e.clientY >= 0 && e.clientY <= window.innerHeight * 0.40;
+    if (!inHeadZone) {
+      lastPatX = null;
+      patStroke = Math.max(0, patStroke - 20);
+      return;
+    }
+    if (lastPatX !== null) {
+      const dx = Math.abs(e.clientX - lastPatX);
+      if (dx >= 2 && dx <= 40) {
+        patStroke += dx;
+        if (patStroke >= 55) {
+          triggerHeadpat(e.clientX, e.clientY, false);
+        }
+      }
+    }
+    lastPatX = e.clientX;
+  });
+
+  window.addEventListener("dblclick", (e) => {
+    if (e.clientY <= window.innerHeight * 0.45) {
+      triggerHeadpat(e.clientX, e.clientY, true);
+    }
+  });
+
+  // 2. Music-reactive floating notes (♪ ♫) while Now Playing status is Playing
+  let musicPlaying = false;
+  if (invoke) {
+    setInterval(async () => {
+      if (state.settings?.companion?.musicNotesEnabled === false || state.afkSleeping || state.stealthActive) {
+        musicPlaying = false;
+        return;
+      }
+      try {
+        const np = await invoke("os_now_playing");
+        musicPlaying = Boolean(np && np.title && String(np.status || "").toLowerCase() === "playing");
+      } catch (_) {
+        musicPlaying = false;
+      }
+    }, 6000);
+
+    setInterval(() => {
+      if (!musicPlaying || state.afkSleeping || state.dragging || state.stealthActive) return;
+      if (state.settings?.companion?.musicNotesEnabled === false) return;
+      const notes = ["♪", "♫", "♩"];
+      const x = window.innerWidth * (0.25 + Math.random() * 0.5);
+      const y = window.innerHeight * (0.22 + Math.random() * 0.25);
+      spawnFxParticle("fx-note", notes[Math.floor(Math.random() * notes.length)], x, y);
+    }, 2400);
+  }
 }
 
 init();

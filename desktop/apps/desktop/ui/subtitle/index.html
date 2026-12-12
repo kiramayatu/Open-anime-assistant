@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Live Screen Subtitles</title>
+    <link rel="stylesheet" href="subtitle.css" />
+  </head>
+  <body>
+    <div id="sub-card">
+      <div id="sub-bar" data-tauri-drag-region>
+        <div class="sub-left" data-tauri-drag-region>
+          <span id="sub-dot" class="dot live"></span>
+          <span id="sub-title" data-tauri-drag-region>Live Subtitles</span>
+        </div>
+        <div class="sub-actions">
+          <button id="btn-toggle-orig" title="Show/Hide Original Text">原</button>
+          <button id="btn-copy" title="Copy Translation">📋</button>
+          <button id="btn-resnip" title="Select New Region">✂</button>
+          <button id="btn-pause" title="Pause / Resume Watching">⏸</button>
+          <button id="btn-close" class="danger" title="Stop Live Subtitles">✕</button>
+        </div>
+      </div>
+      <div id="sub-body">
+        <div id="sub-original" class="sub-original hidden"></div>
+        <div id="sub-translated" class="sub-translated">Watching selected screen region…</div>
+      </div>
+    </div>
+    <script src="subtitle.js"></script>
+  </body>
+</html>
+

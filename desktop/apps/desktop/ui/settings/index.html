@@ -89,6 +89,18 @@
             <input id="voiceReactions" type="checkbox" />
             Voice reactions when touched, grabbed, or dropped
           </label>
+          <label class="row">
+            <input id="headpatEnabled" type="checkbox" />
+            Headpat petting reactions (rub or double-click head for hearts)
+          </label>
+          <label class="row">
+            <input id="musicNotesEnabled" type="checkbox" />
+            Floating music notes (♪ ♫) while music is playing
+          </label>
+          <label>
+            Break / Stretch Reminder (minutes active without AFK, 0 = off)
+            <input id="breakReminderMinutes" type="number" min="0" max="240" step="5" />
+          </label>
           <label>
             Sprite Size (<span id="spriteSizeVal">192</span> px)
             <input id="spriteSize" type="range" min="112" max="360" step="8" />
@@ -110,10 +122,24 @@
         <section class="panel" id="tab-animations">
           <div class="anim-header">
             <div>
-              <h2>Sprite Animations</h2>
-              <p class="hint">Assign animated WebP, GIF, or PNG sprites for each state. Changes apply immediately.</p>
+              <h2>Sprite Packs (One-Click Switch)</h2>
+              <p class="hint">Switch all 7 poses at once, or import a custom folder of animated WebP/GIF/PNG sprites.</p>
             </div>
-            <span id="anim-summary-pill" class="anim-summary-pill">0 / 5 active</span>
+            <div class="actions-inline">
+              <input id="import-pack-input" type="file" webkitdirectory directory multiple style="display:none" />
+              <button id="btn-import-pack" class="secondary-btn" type="button">Import Folder…</button>
+              <button id="btn-refresh-packs" class="secondary-btn" type="button">Refresh</button>
+            </div>
+          </div>
+          <div id="pack-status" class="status-text" style="margin-bottom:8px;"></div>
+          <div id="sprite-pack-grid" class="sprite-pack-grid"></div>
+
+          <div class="anim-header" style="margin-top:18px;">
+            <div>
+              <h2>Per-Pose Overrides</h2>
+              <p class="hint">Fine-tune individual pose animations (WebP, GIF, or PNG). Changes apply immediately.</p>
+            </div>
+            <span id="anim-summary-pill" class="anim-summary-pill">0 / 7 active</span>
           </div>
           <div id="sprite-grid" class="sprite-grid"></div>
         </section>
@@ -193,7 +219,16 @@
             Max Capture Resolution (px)
             <input id="maxResolution" type="number" min="640" max="2560" step="160" />
           </label>
+          <label>
+            Region Translator Target Language
+            <input id="translateTargetLang" type="text" placeholder="English" />
+          </label>
+          <label class="row">
+            <input id="translateReadAloud" type="checkbox" />
+            Read region translations aloud via TTS
+          </label>
           <div class="actions-inline">
+            <button id="btn-test-translate" class="secondary-btn" type="button">Snip &amp; Translate Now</button>
             <button id="btn-test-proactive" class="secondary-btn" type="button">Test Proactive Now</button>
             <button id="btn-clear-screen-cache" class="secondary-btn" type="button">Clear RAM Cache</button>
             <span id="screen-cache-status" class="status-text"></span>
@@ -238,8 +273,19 @@
             <input id="hkCaptureScreen" type="text" />
           </label>
           <label>
-            Push-to-Talk
+            Screen Region Translator Hotkey
+            <input id="hkTranslateRegion" type="text" placeholder="Alt+T" />
+          </label>
+          <label>
+            Push-to-Talk Hotkey
             <input id="hkPushToTalk" type="text" />
+          </label>
+          <label>
+            Push-to-Talk Mode
+            <select id="hkPushToTalkMode">
+              <option value="toggle">Press to Start / Press again to Send (Best for Linux &amp; Windows)</option>
+              <option value="hold">Hold Key to Speak, Release to Send</option>
+            </select>
           </label>
           <label>
             Stealth Boss Key (Instant Hide / Restore)
@@ -249,6 +295,20 @@
             <input id="launchAtLogin" type="checkbox" />
             Launch Open Anime Assistant Desktop at login
           </label>
+
+          <div class="update-card" id="update-card">
+            <div class="update-header">
+              <div>
+                <strong>Desktop Companion Updates</strong>
+                <div id="update-version-line" class="hint">Checking installed version…</div>
+              </div>
+              <div class="actions-inline">
+                <button id="btn-check-updates" class="secondary-btn" type="button">Check for Updates</button>
+                <button id="btn-download-update" class="primary-btn" type="button" style="display:none">Download Update ↗</button>
+              </div>
+            </div>
+            <div id="update-status" class="status-text"></div>
+          </div>
         </section>
 
         <footer class="footer-bar">
