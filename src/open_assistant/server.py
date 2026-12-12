@@ -24,20 +24,57 @@ from .service_context import ServiceContext
 from .config_manager.utils import Config
 
 
-# Create a custom StaticFiles class that adds CORS headers
+# Create a custom StaticFiles class that adds CORS headers respecting configured origins
 class CORSStaticFiles(StarletteStaticFiles):
     """
-    Static files handler that adds CORS headers to all responses.
+    Static files handler that applies origin-checked CORS headers to responses.
     Needed because Starlette StaticFiles might bypass standard middleware.
     """
+
+    def __init__(
+        self,
+        *args,
+        allowed_origins: list[str] | None = None,
+        origin_regex: str | None = None,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        import re
+
+        self._allowed_origins = set(allowed_origins or [])
+        self._allow_all = "*" in self._allowed_origins
+        self._origin_re = re.compile(origin_regex) if origin_regex else None
+
+    def _resolve_cors_origin(self, scope) -> str | None:
+        if self._allow_all:
+            return "*"
+        origin = None
+        for key, value in scope.get("headers", ()):
+            if key.lower() == b"origin":
+                origin = value.decode("latin-1", errors="ignore").strip()
+                break
+        if not origin:
+            return None
+        if origin in self._allowed_origins or origin in (
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ):
+            return origin
+        if self._origin_re and self._origin_re.match(origin):
+            return origin
+        return None
 
     async def get_response(self, path: str, scope):
         response = await super().get_response(path, scope)
 
-        # Add CORS headers to all responses
-        response.headers["Access-Control-Allow-Origin"] = "*"
-        response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "*"
+        cors_origin = self._resolve_cors_origin(scope)
+        if cors_origin:
+            response.headers["Access-Control-Allow-Origin"] = cors_origin
+            if cors_origin != "*":
+                response.headers["Vary"] = "Origin"
+            response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "*"
         response.headers["X-Content-Type-Options"] = "nosniff"
 
         if path.endswith(".js"):
@@ -178,34 +215,38 @@ class WebSocketServer:
             name="cache",
         )
 
-        # Mount static files with CORS-enabled handlers
+        # Mount static files with origin-checked CORS handlers
+        cors_kwargs = {
+            "allowed_origins": allowed_origins,
+            "origin_regex": lan_origin_regex,
+        }
         self.app.mount(
             "/live2d-models",
-            CORSStaticFiles(directory="live2d-models"),
+            CORSStaticFiles(directory="live2d-models", **cors_kwargs),
             name="live2d-models",
         )
         self.app.mount(
             "/bg",
-            CORSStaticFiles(directory="backgrounds"),
+            CORSStaticFiles(directory="backgrounds", **cors_kwargs),
             name="backgrounds",
         )
         self.app.mount(
             "/avatars",
-            AvatarStaticFiles(directory="avatars"),
+            AvatarStaticFiles(directory="avatars", **cors_kwargs),
             name="avatars",
         )
 
         # Mount web tool directory separately from frontend
         self.app.mount(
             "/web-tool",
-            CORSStaticFiles(directory="web_tool", html=True),
+            CORSStaticFiles(directory="web_tool", html=True, **cors_kwargs),
             name="web_tool",
         )
 
         # Mount main frontend last (as catch-all)
         self.app.mount(
             "/",
-            CORSStaticFiles(directory="frontend", html=True),
+            CORSStaticFiles(directory="frontend", html=True, **cors_kwargs),
             name="frontend",
         )
 

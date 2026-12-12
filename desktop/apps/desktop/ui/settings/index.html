@@ -14,6 +14,8 @@
           <button class="tab active" data-tab="connection">Connection</button>
           <button class="tab" data-tab="companion">Companion &amp; Pet</button>
           <button class="tab" data-tab="animations">Animations</button>
+          <button class="tab" data-tab="mood">Mood &amp; Greetings</button>
+          <button class="tab" data-tab="alarms">Timers &amp; Alarms</button>
           <button class="tab" data-tab="bubble">Bubble Chat</button>
           <button class="tab" data-tab="screen">Screen Read (Cron)</button>
           <button class="tab" data-tab="stealth">Stealth &amp; Privacy</button>
@@ -142,6 +144,96 @@
             <span id="anim-summary-pill" class="anim-summary-pill">0 / 7 active</span>
           </div>
           <div id="sprite-grid" class="sprite-grid"></div>
+        </section>
+
+        <section class="panel" id="tab-mood">
+          <h2>Mood &amp; Customizable Greetings</h2>
+          <p class="hint">
+            Choose a built-in personality mood preset or customize every greeting, headpat, focus-done, and alarm voice line.
+          </p>
+          <div class="mood-stats-bar" id="mood-stats-bar">
+            <div class="mood-stat"><span class="hint">Mood</span><strong id="mood-stat-label">Happy 😊</strong></div>
+            <div class="mood-stat"><span class="hint">Score</span><strong id="mood-stat-score">72 / 100</strong></div>
+            <div class="mood-stat"><span class="hint">Headpats Today</span><strong id="mood-stat-pats">0</strong></div>
+            <div class="mood-stat"><span class="hint">Focus Mins</span><strong id="mood-stat-focus">0m</strong></div>
+          </div>
+          <label class="row">
+            <input id="moodEnabled" type="checkbox" />
+            Enable daily mood tracking &amp; mood-reactive lines
+          </label>
+          <label class="row">
+            <input id="moodLaunchGreeting" type="checkbox" />
+            Time-aware greeting on launch (Morning / Afternoon / Evening / Late Night)
+          </label>
+          <label>
+            Mood Personality Preset
+            <select id="moodPreset">
+              <option value="cheerful">Cheerful &amp; Bright (Default)</option>
+              <option value="calm">Calm &amp; Gentle (Soothing)</option>
+              <option value="playful">Playful / Teasing (Tsundere-lite)</option>
+              <option value="focused">Focused / Study Buddy</option>
+              <option value="custom">Custom (Use your lines below)</option>
+            </select>
+          </label>
+          <label>
+            Custom Morning Greeting (leave blank to use preset)
+            <input id="moodCustomMorning" type="text" placeholder="e.g. Good morning! Let's have a cozy day~" />
+          </label>
+          <label>
+            Custom Afternoon Greeting
+            <input id="moodCustomAfternoon" type="text" placeholder="e.g. Afternoon check-in! Remember to hydrate!" />
+          </label>
+          <label>
+            Custom Evening Greeting
+            <input id="moodCustomEvening" type="text" placeholder="e.g. Good evening! Ready to unwind?" />
+          </label>
+          <label>
+            Custom Late-Night Greeting
+            <input id="moodCustomNight" type="text" placeholder="e.g. Still up? Don't stay up too late!" />
+          </label>
+          <label>
+            Custom Headpat Reaction Lines (one per line — picks randomly!)
+            <textarea id="moodCustomHeadpat" rows="3" placeholder="Hehe, that feels nice!&#10;Ehehe, more headpats please~"></textarea>
+          </label>
+          <label>
+            Custom Focus Timer Complete Line
+            <input id="moodCustomFocusDone" type="text" placeholder="e.g. Focus sprint complete! Great job!" />
+          </label>
+          <label>
+            Custom Alarm Wake-Up Line
+            <input id="moodCustomAlarm" type="text" placeholder="e.g. Wake up! Your alarm is ringing!" />
+          </label>
+        </section>
+
+        <section class="panel" id="tab-alarms">
+          <h2>Focus Timer, Local Reminders &amp; Alarm Clock</h2>
+          <p class="hint">
+            Runs 100% locally in the desktop companion — no calendar or external webhook required. You can also type <code>/focus 25</code>, <code>/remind 15m msg</code>, or <code>/alarm 07:30 label</code> in Bubble Chat.
+          </p>
+          <div class="actions-inline" style="margin-bottom:14px;">
+            <button id="btn-focus-25" class="primary-btn" type="button">🍅 Start 25m Focus</button>
+            <button id="btn-focus-50" class="secondary-btn" type="button">🍅 Start 50m Focus</button>
+            <button id="btn-timer-stop" class="secondary-btn" type="button">⏹ Stop Active Timer</button>
+            <span id="timer-live-status" class="status-text"></span>
+          </div>
+
+          <h3 style="margin:14px 0 8px;font-size:14px;">Add Alarm Clock</h3>
+          <div class="alarm-form">
+            <input id="alarmTimeInput" type="time" value="07:30" />
+            <input id="alarmLabelInput" type="text" placeholder="Alarm label (e.g. Morning Wakeup)" />
+            <select id="alarmRepeatInput">
+              <option value="daily">Daily</option>
+              <option value="weekdays">Weekdays (Mon–Fri)</option>
+              <option value="weekends">Weekends (Sat–Sun)</option>
+              <option value="once">Once</option>
+            </select>
+            <button id="btn-alarm-add" class="primary-btn" type="button">+ Add Alarm</button>
+          </div>
+          <div class="actions-inline" style="margin:6px 0 12px;">
+            <label class="row" style="margin:0;"><input id="alarmChimeInput" type="checkbox" checked /> Play gentle chime</label>
+            <label class="row" style="margin:0;"><input id="alarmVoiceInput" type="checkbox" checked /> Speak wake-up line</label>
+          </div>
+          <div id="alarm-list" class="alarm-list"></div>
         </section>
 
         <section class="panel" id="tab-bubble">
@@ -277,6 +369,10 @@
             <input id="hkTranslateRegion" type="text" placeholder="Alt+T" />
           </label>
           <label>
+            Smart Clipboard Assistant Hotkey (Translate / Explain Copied Text)
+            <input id="hkAskClipboard" type="text" placeholder="Alt+C" />
+          </label>
+          <label>
             Push-to-Talk Hotkey
             <input id="hkPushToTalk" type="text" />
           </label>
@@ -303,6 +399,7 @@
                 <div id="update-version-line" class="hint">Checking installed version…</div>
               </div>
               <div class="actions-inline">
+                <button id="btn-rerun-wizard" class="secondary-btn" type="button">Setup Wizard</button>
                 <button id="btn-check-updates" class="secondary-btn" type="button">Check for Updates</button>
                 <button id="btn-download-update" class="primary-btn" type="button" style="display:none">Download Update ↗</button>
               </div>
@@ -316,6 +413,64 @@
           <button id="btn-save" class="primary-btn" type="button">Save Settings</button>
         </footer>
       </main>
+    </div>
+
+    <!-- 3-Step First-Run Setup Wizard Modal -->
+    <div id="wizard-backdrop" class="wizard-backdrop hidden">
+      <div class="wizard-card">
+        <div class="wizard-top">
+          <div>
+            <h2 style="margin:0;">Welcome to Open Anime Assistant ✨</h2>
+            <p class="hint" id="wizard-step-sub" style="margin:4px 0 0;">Step 1 of 3 — Connect to your backend server</p>
+          </div>
+          <button id="btn-wizard-skip" class="secondary-btn" type="button">Skip</button>
+        </div>
+
+        <div class="wizard-step" id="wiz-step-1">
+          <label>
+            Backend Server URL
+            <input id="wizServerUrl" type="text" placeholder="http://127.0.0.1:12393" />
+          </label>
+          <label>
+            API Key (optional if blank on server)
+            <input id="wizApiKey" type="password" placeholder="Paste API key from conf.yaml" />
+          </label>
+          <div class="actions-inline">
+            <button id="btn-wiz-test" class="secondary-btn" type="button">Test Connection</button>
+            <span id="wiz-test-status" class="status-text"></span>
+          </div>
+        </div>
+
+        <div class="wizard-step hidden" id="wiz-step-2">
+          <p class="hint">Pick your starter character sprite pack (you can switch or import more anytime in Animations):</p>
+          <div id="wiz-pack-grid" class="sprite-pack-grid"></div>
+        </div>
+
+        <div class="wizard-step hidden" id="wiz-step-3">
+          <p class="hint">Quick tips &amp; global hotkeys you can use from any app or game:</p>
+          <ul class="wiz-tips">
+            <li><strong>Left-click</strong> companion → Toggle Bubble Chat · <strong>Right-click</strong> → Glass Quick Menu</li>
+            <li><strong>Alt+T</strong> → Snip &amp; Translate screen region (or 📌 Pin &amp; Watch live subtitles)</li>
+            <li><strong>Alt+C</strong> → Translate or explain copied clipboard text/code</li>
+            <li><strong>Ctrl+Shift+V</strong> → Global Push-to-Talk voice input</li>
+            <li><strong>Drag &amp; Drop</strong> any image, PDF, or code file right onto the companion!</li>
+          </ul>
+          <label>
+            Mood Personality Preset
+            <select id="wizMoodPreset">
+              <option value="cheerful">Cheerful &amp; Bright</option>
+              <option value="calm">Calm &amp; Gentle</option>
+              <option value="playful">Playful / Teasing</option>
+              <option value="focused">Focused / Study Buddy</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="wizard-footer">
+          <button id="btn-wiz-back" class="secondary-btn" type="button" style="visibility:hidden">← Back</button>
+          <button id="btn-wiz-next" class="primary-btn" type="button">Next →</button>
+        </div>
+      </div>
     </div>
 
     <script src="settings.js"></script>

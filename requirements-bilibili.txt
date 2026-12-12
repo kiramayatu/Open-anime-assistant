@@ -2,13 +2,7 @@
 #    uv pip compile pyproject.toml --extra bilibili -o requirements-bilibili.txt --no-deps --universal
 aiohttp==3.14.5
     # via open-assistant (pyproject.toml)
-anthropic==2.20.0
-    # via open-assistant (pyproject.toml)
-azure-cognitiveservices-speech==1.53.1
-    # via open-assistant (pyproject.toml)
 brotli==1.2.1
-    # via open-assistant (pyproject.toml)
-cartesia==5.5.0
     # via open-assistant (pyproject.toml)
 chardet==7.7.0
     # via open-assistant (pyproject.toml)
@@ -18,15 +12,11 @@ duckduckgo-mcp-server==0.7.0
     # via open-assistant (pyproject.toml)
 edge-tts==7.4.2
     # via open-assistant (pyproject.toml)
-elevenlabs==2.82.0
-    # via open-assistant (pyproject.toml)
 fastapi==0.162.5 ; python_full_version < '3.11'
     # via open-assistant (pyproject.toml)
 fastapi==0.168.0 ; python_full_version >= '3.11'
     # via open-assistant (pyproject.toml)
 gradio-client==2.7.2
-    # via open-assistant (pyproject.toml)
-groq==1.7.0
     # via open-assistant (pyproject.toml)
 httpx==0.29.0
     # via open-assistant (pyproject.toml)

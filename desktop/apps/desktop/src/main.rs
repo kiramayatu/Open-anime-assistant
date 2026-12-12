@@ -7,9 +7,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local, Timelike, Weekday};
 use oa_client::{build_ws_url, test_connection, ClientConfig, ConnectionTestResult};
 use oa_os::backend::{find_backend_root, is_local_server_url, BackendProcess};
+use oa_os::clipboard::{classify_clipboard_text, read_clipboard_text};
 use oa_os::foreground::{read_active_window, read_running_apps, ActiveWindowInfo};
 use oa_os::media::{read_now_playing, NowPlayingInfo};
 use oa_os::scheduler::is_screen_read_due;
@@ -19,8 +20,8 @@ use oa_os::screenshot::{
 use oa_os::stealth::{detect_active_meeting_or_screenshare, StealthController, StealthStatus};
 use oa_pet::bubble::BubbleState;
 use oa_pet::walker::{WalkerState, WorkArea};
-use oa_settings::{DesktopSettings, SettingsStore};
-use serde::Serialize;
+use oa_settings::{AlarmEntry, DesktopSettings, MoodSettings, SettingsStore};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,6 +57,42 @@ struct AppState {
     pin_watch_last: Mutex<Option<serde_json::Value>>,
     ptt_active: Mutex<bool>,
     active_streak_secs: Mutex<u64>,
+    active_timers: Mutex<Vec<ActiveTimer>>,
+    mood_state: Mutex<CompanionMoodState>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveTimer {
+    id: String,
+    kind: String, // "focus" | "reminder" | "snooze"
+    label: String,
+    duration_secs: u64,
+    ends_at_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionMoodState {
+    date: String,
+    headpats_today: u32,
+    focus_minutes_today: u32,
+    chats_today: u32,
+    mood_score: u32, // 0..100
+    last_greeting_slot: String,
+}
+
+impl Default for CompanionMoodState {
+    fn default() -> Self {
+        Self {
+            date: Local::now().format("%Y-%m-%d").to_string(),
+            headpats_today: 0,
+            focus_minutes_today: 0,
+            chats_today: 0,
+            mood_score: 72,
+            last_greeting_slot: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1183,6 +1220,18 @@ fn sync_autostart_and_shortcuts(app: &AppHandle, cfg: &DesktopSettings) {
         });
     }
 
+    let clip_hk = cfg.hotkeys.ask_clipboard.trim().to_string();
+    if !clip_hk.is_empty() {
+        let _ = gs.on_shortcut(clip_hk.as_str(), |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = trigger_clipboard_ask_internal(&handle).await;
+                });
+            }
+        });
+    }
+
     let ptt_hk = cfg.hotkeys.push_to_talk.trim().to_string();
     let ptt_mode = cfg.hotkeys.push_to_talk_mode.clone();
     if !ptt_hk.is_empty() {
@@ -2185,6 +2234,414 @@ fn trigger_screen_ask_now(app: AppHandle) {
     let _ = app.emit("desktop:trigger-screen-capture", ());
 }
 
+// ---------------------------------------------------------------------------
+// Focus Timer, Local Reminders & Wall-Clock Alarm Clock
+// ---------------------------------------------------------------------------
+fn alarm_matches_weekday(repeat: &str, wd: Weekday) -> bool {
+    match repeat {
+        "weekdays" => !matches!(wd, Weekday::Sat | Weekday::Sun),
+        "weekends" => matches!(wd, Weekday::Sat | Weekday::Sun),
+        _ => true,
+    }
+}
+
+#[tauri::command]
+fn timer_list(state: State<'_, AppState>) -> Vec<serde_json::Value> {
+    let now_ts = Local::now().timestamp();
+    state
+        .active_timers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let rem = (t.ends_at_ts - now_ts).max(0);
+            serde_json::json!({
+                "id": t.id,
+                "kind": t.kind,
+                "label": t.label,
+                "durationSecs": t.duration_secs,
+                "remainingSecs": rem,
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn timer_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    label: String,
+    duration_secs: u64,
+) -> Result<serde_json::Value, String> {
+    let secs = duration_secs.clamp(5, 24 * 3600);
+    let clean_kind = match kind.as_str() {
+        "focus" | "reminder" | "snooze" => kind,
+        _ => "reminder".to_string(),
+    };
+    let clean_label = if label.trim().is_empty() {
+        if clean_kind == "focus" {
+            "Focus Session".to_string()
+        } else {
+            "Reminder".to_string()
+        }
+    } else {
+        label.trim().chars().take(120).collect()
+    };
+    let now = Local::now();
+    let id = format!("tmr_{}", now.timestamp_millis());
+    let entry = ActiveTimer {
+        id: id.clone(),
+        kind: clean_kind.clone(),
+        label: clean_label.clone(),
+        duration_secs: secs,
+        ends_at_ts: now.timestamp() + secs as i64,
+    };
+    {
+        let mut timers = state.active_timers.lock().unwrap();
+        // Replace existing focus timer if starting a new focus session
+        if clean_kind == "focus" {
+            timers.retain(|t| t.kind != "focus");
+        }
+        timers.push(entry);
+    }
+    let payload = serde_json::json!({
+        "id": id,
+        "kind": clean_kind,
+        "label": clean_label,
+        "durationSecs": secs,
+        "remainingSecs": secs,
+    });
+    let _ = app.emit("desktop:timer-tick", &payload);
+    Ok(payload)
+}
+
+#[tauri::command]
+fn timer_cancel(app: AppHandle, state: State<'_, AppState>, id: Option<String>) {
+    let mut timers = state.active_timers.lock().unwrap();
+    if let Some(tid) = id.filter(|s| !s.is_empty()) {
+        timers.retain(|t| t.id != tid);
+    } else {
+        timers.clear();
+    }
+    let remaining_empty = timers.is_empty();
+    drop(timers);
+    if remaining_empty {
+        let _ = app.emit("desktop:timer-tick", serde_json::Value::Null);
+    }
+}
+
+#[tauri::command]
+fn alarm_list(state: State<'_, AppState>) -> Vec<AlarmEntry> {
+    state.settings.lock().unwrap().alarms.clone()
+}
+
+#[tauri::command]
+fn alarm_upsert(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut alarm: AlarmEntry,
+) -> Result<Vec<AlarmEntry>, String> {
+    if alarm.id.trim().is_empty() {
+        alarm.id = format!("alm_{}", Local::now().timestamp_millis());
+    }
+    alarm.hour = alarm.hour.min(23);
+    alarm.minute = alarm.minute.min(59);
+    alarm.label = alarm.label.trim().chars().take(80).collect();
+    if alarm.label.is_empty() {
+        alarm.label = "Alarm".to_string();
+    }
+    if !matches!(
+        alarm.repeat.as_str(),
+        "once" | "daily" | "weekdays" | "weekends"
+    ) {
+        alarm.repeat = "daily".to_string();
+    }
+    let mut cfg = state.settings.lock().unwrap();
+    if let Some(existing) = cfg.alarms.iter_mut().find(|a| a.id == alarm.id) {
+        *existing = alarm;
+    } else {
+        cfg.alarms.push(alarm);
+    }
+    cfg.alarms.sort_by_key(|a| (a.hour, a.minute));
+    let saved = state.store.save(&cfg).map_err(|e| e.to_string())?;
+    *cfg = saved.clone();
+    let list = cfg.alarms.clone();
+    drop(cfg);
+    let _ = app.emit("desktop:settings-updated", &saved);
+    Ok(list)
+}
+
+#[tauri::command]
+fn alarm_delete(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<AlarmEntry>, String> {
+    let mut cfg = state.settings.lock().unwrap();
+    cfg.alarms.retain(|a| a.id != id);
+    let saved = state.store.save(&cfg).map_err(|e| e.to_string())?;
+    *cfg = saved.clone();
+    let list = cfg.alarms.clone();
+    drop(cfg);
+    let _ = app.emit("desktop:settings-updated", &saved);
+    Ok(list)
+}
+
+#[tauri::command]
+fn alarm_snooze(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    label: String,
+    minutes: u64,
+) -> Result<serde_json::Value, String> {
+    let mins = minutes.clamp(1, 60);
+    let clean = if label.trim().is_empty() {
+        "Snoozed Alarm".to_string()
+    } else {
+        format!("{} (Snoozed)", label.trim())
+    };
+    timer_start(app, state, "snooze".to_string(), clean, mins * 60)
+}
+
+// ---------------------------------------------------------------------------
+// Smart Clipboard Assistant (Alt+C)
+// ---------------------------------------------------------------------------
+async fn trigger_clipboard_ask_internal(app: &AppHandle) -> Result<(), String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("AppState unavailable".to_string());
+    };
+    let text = tokio::task::spawn_blocking(|| read_clipboard_text(6000))
+        .await
+        .map_err(|e| format!("Clipboard task failed: {e}"))??;
+    let kind = classify_clipboard_text(&text);
+    let target_lang = state
+        .settings
+        .lock()
+        .unwrap()
+        .screen_read
+        .translate_target_lang
+        .clone();
+    let _ = ensure_overlay_window(app);
+    let _ = ensure_bubble_window(app, true);
+    let _ = app.emit(
+        "desktop:clipboard-ask",
+        serde_json::json!({
+            "text": text,
+            "kind": kind,
+            "targetLang": target_lang,
+        }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn ask_clipboard_now(app: AppHandle) -> Result<(), String> {
+    trigger_clipboard_ask_internal(&app).await
+}
+
+// ---------------------------------------------------------------------------
+// Customizable Companion Mood & Daily Bond System + First-Run Setup Wizard
+// ---------------------------------------------------------------------------
+fn mood_state_path(store: &SettingsStore) -> std::path::PathBuf {
+    store.settings_path().with_file_name("companion_mood.json")
+}
+
+fn load_mood_state(store: &SettingsStore) -> CompanionMoodState {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let loaded: CompanionMoodState = std::fs::read_to_string(mood_state_path(store))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if loaded.date != today {
+        // Carry over gentle warm baseline mood into the new day
+        CompanionMoodState {
+            date: today,
+            headpats_today: 0,
+            focus_minutes_today: 0,
+            chats_today: 0,
+            mood_score: loaded.mood_score.clamp(65, 85),
+            last_greeting_slot: String::new(),
+        }
+    } else {
+        loaded
+    }
+}
+
+fn save_mood_state(store: &SettingsStore, st: &CompanionMoodState) {
+    let path = mood_state_path(store);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(st) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn resolve_mood_line(cfg: &MoodSettings, slot: &str, seed: usize) -> String {
+    // 1. User custom override takes highest priority
+    let custom = match slot {
+        "morning" => cfg.custom_morning.trim(),
+        "afternoon" => cfg.custom_afternoon.trim(),
+        "evening" => cfg.custom_evening.trim(),
+        "night" => cfg.custom_night.trim(),
+        "focus_done" => cfg.custom_focus_done_line.trim(),
+        "alarm" => cfg.custom_alarm_line.trim(),
+        "headpat" => {
+            let valid: Vec<&str> = cfg
+                .custom_headpat_lines
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !valid.is_empty() {
+                return valid[seed % valid.len()].to_string();
+            }
+            ""
+        }
+        _ => "",
+    };
+    if !custom.is_empty() {
+        return custom.to_string();
+    }
+
+    // 2. Built-in mood preset packs
+    let preset = cfg.preset.as_str();
+    match (preset, slot) {
+        ("calm", "morning") => "Good morning. Take your time easing into today — I'm right here with you.".to_string(),
+        ("calm", "afternoon") => "Good afternoon. Let's keep a gentle, steady pace today.".to_string(),
+        ("calm", "evening") => "Good evening. You've done well today — remember to unwind a little.".to_string(),
+        ("calm", "night") => "It's getting late. Don't forget to rest your eyes when you're ready.".to_string(),
+        ("calm", "focus_done") => "Your focus session is complete. Take a quiet breath and stretch.".to_string(),
+        ("calm", "alarm") => "Gentle reminder — it's time for your alarm.".to_string(),
+        ("calm", "headpat") => {
+            let lines = ["Mm... thank you.", "That's really soothing.", "Hehe, so warm..."];
+            lines[seed % lines.len()].to_string()
+        }
+
+        ("playful", "morning") => "Rise and shine! Don't tell me you almost overslept~".to_string(),
+        ("playful", "afternoon") => "Afternoon already! Ready to cause a little productive chaos?".to_string(),
+        ("playful", "evening") => "Evening! What are we gaming or coding tonight?".to_string(),
+        ("playful", "night") => "Still awake at this hour? Okay night owl, I'll stay up with you!".to_string(),
+        ("playful", "focus_done") => "Ding ding! Focus session crushed — go grab a treat!".to_string(),
+        ("playful", "alarm") => "Hey hey! Alarm's ringing! No ignoring me!".to_string(),
+        ("playful", "headpat") => {
+            let lines = [
+                "H-hey, you're messing up my hair... okay, maybe a little more.",
+                "Ehehe, you really love petting me, huh?",
+                "Kyaa, headpats accepted!",
+            ];
+            lines[seed % lines.len()].to_string()
+        }
+
+        ("focused", "morning") => "Good morning. Ready to knock out today's top priorities?".to_string(),
+        ("focused", "afternoon") => "Afternoon check-in. Stay sharp — want to run a 25-minute focus sprint?".to_string(),
+        ("focused", "evening") => "Good evening. Great work today — let's wrap up cleanly.".to_string(),
+        ("focused", "night") => "Late-night session active. Pace yourself and hydrate.".to_string(),
+        ("focused", "focus_done") => "Focus sprint complete! Great discipline — take a 5-minute break.".to_string(),
+        ("focused", "alarm") => "Scheduled alarm triggered. Time to transition to your next task.".to_string(),
+        ("focused", "headpat") => {
+            let lines = ["Appreciate the morale boost!", "Thanks — back to crushing goals!", "Hehe, nice quick break."];
+            lines[seed % lines.len()].to_string()
+        }
+
+        // Default: "cheerful" (and fallback for "custom" when a field is left blank)
+        (_, "morning") => "Good morning! Hope you have a bright, awesome day today!".to_string(),
+        (_, "afternoon") => "Good afternoon! How's your day going so far?".to_string(),
+        (_, "evening") => "Good evening! Time to relax or finish up something fun?".to_string(),
+        (_, "night") => "Late night vibes! Remember to take care of yourself and get some rest soon!".to_string(),
+        (_, "focus_done") => "Yay, you finished your focus session! Time for a quick stretch!".to_string(),
+        (_, "alarm") => "Wake up, wake up! Your alarm is going off!".to_string(),
+        (_, "headpat") => {
+            let lines = [
+                "Hehe, that feels nice!",
+                "Ehehe, headpats!",
+                "Thank you, that makes me so happy!",
+            ];
+            lines[seed % lines.len()].to_string()
+        }
+        _ => "Hi there! I'm right here whenever you need me!".to_string(),
+    }
+}
+
+fn current_day_slot(hour: u32) -> &'static str {
+    match hour {
+        5..=11 => "morning",
+        12..=16 => "afternoon",
+        17..=21 => "evening",
+        _ => "night",
+    }
+}
+
+#[tauri::command]
+fn mood_get_state(state: State<'_, AppState>) -> serde_json::Value {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let mut ms = state.mood_state.lock().unwrap();
+    if ms.date != today {
+        *ms = load_mood_state(&state.store);
+    }
+    let label = match ms.mood_score {
+        85..=100 => "Radiant ✨",
+        70..=84 => "Happy 😊",
+        50..=69 => "Chill ☁️",
+        _ => "Sleepy 🌙",
+    };
+    serde_json::json!({
+        "date": ms.date,
+        "headpatsToday": ms.headpats_today,
+        "focusMinutesToday": ms.focus_minutes_today,
+        "chatsToday": ms.chats_today,
+        "moodScore": ms.mood_score,
+        "moodLabel": label,
+    })
+}
+
+#[tauri::command]
+fn mood_record_event(state: State<'_, AppState>, kind: String) -> serde_json::Value {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let mut ms = state.mood_state.lock().unwrap();
+    if ms.date != today {
+        *ms = load_mood_state(&state.store);
+    }
+    match kind.as_str() {
+        "headpat" => {
+            ms.headpats_today = ms.headpats_today.saturating_add(1);
+            ms.mood_score = (ms.mood_score + 2).min(100);
+        }
+        "focus" => {
+            ms.mood_score = (ms.mood_score + 5).min(100);
+        }
+        "chat" => {
+            ms.chats_today = ms.chats_today.saturating_add(1);
+            ms.mood_score = (ms.mood_score + 1).min(100);
+        }
+        _ => {}
+    }
+    save_mood_state(&state.store, &ms);
+    let score = ms.mood_score;
+    let pats = ms.headpats_today;
+    drop(ms);
+    serde_json::json!({ "ok": true, "moodScore": score, "headpatsToday": pats })
+}
+
+#[tauri::command]
+fn mood_pick_line(state: State<'_, AppState>, slot: String) -> String {
+    let cfg = state.settings.lock().unwrap().mood.clone();
+    let seed = (Local::now().timestamp_millis().unsigned_abs() as usize) / 13;
+    resolve_mood_line(&cfg, &slot, seed)
+}
+
+#[tauri::command]
+fn wizard_complete(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let mut cfg = state.settings.lock().unwrap();
+    cfg.first_run_completed = true;
+    let saved = state.store.save(&cfg).map_err(|e| e.to_string())?;
+    *cfg = saved.clone();
+    drop(cfg);
+    let _ = app.emit("desktop:settings-updated", &saved);
+    Ok(())
+}
+
 #[tauri::command]
 fn snip_cancel(app: AppHandle, state: State<'_, AppState>) {
     *state.frozen_snip.lock().unwrap() = None;
@@ -2433,6 +2890,42 @@ fn spawn_background_scheduler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         // Wait for hidden Bubble Chat WebSocket bridge to initialize before first scheduled tick
         tokio::time::sleep(Duration::from_secs(8)).await;
+
+        // Time-aware daily launch greeting (if enabled and not greeted in this day slot yet)
+        if let Some(state) = app.try_state::<AppState>() {
+            let cfg_mood = state.settings.lock().unwrap().mood.clone();
+            let stealth_on = state.stealth.lock().unwrap().is_active();
+            if cfg_mood.enabled && cfg_mood.launch_greeting && !stealth_on {
+                let now = Local::now();
+                let slot = current_day_slot(now.hour());
+                let today = now.format("%Y-%m-%d").to_string();
+                let should_greet = {
+                    let mut ms = state.mood_state.lock().unwrap();
+                    if ms.date != today {
+                        *ms = load_mood_state(&state.store);
+                    }
+                    if ms.last_greeting_slot != slot {
+                        ms.last_greeting_slot = slot.to_string();
+                        save_mood_state(&state.store, &ms);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_greet {
+                    let text = resolve_mood_line(&cfg_mood, slot, now.minute() as usize);
+                    let _ = app.emit(
+                        "desktop:daily-greeting",
+                        serde_json::json!({
+                            "slot": slot,
+                            "text": text,
+                            "preset": cfg_mood.preset,
+                        }),
+                    );
+                }
+            }
+        }
+
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
@@ -2669,6 +3162,134 @@ fn spawn_background_scheduler(app: AppHandle) {
                     *state.active_streak_secs.lock().unwrap() = 0;
                 }
             }
+
+            // 5. Active Focus Timers & Local Reminders
+            {
+                let now_ts = Local::now().timestamp();
+                let mut due_timers = Vec::new();
+                let top_active = {
+                    let mut timers = state.active_timers.lock().unwrap();
+                    let mut remaining = Vec::new();
+                    for t in timers.drain(..) {
+                        if now_ts >= t.ends_at_ts {
+                            due_timers.push(t);
+                        } else {
+                            remaining.push(t);
+                        }
+                    }
+                    *timers = remaining;
+                    timers.first().cloned()
+                };
+
+                if let Some(t) = top_active {
+                    let rem = (t.ends_at_ts - now_ts).max(0);
+                    let _ = app.emit(
+                        "desktop:timer-tick",
+                        serde_json::json!({
+                            "id": t.id,
+                            "kind": t.kind,
+                            "label": t.label,
+                            "durationSecs": t.duration_secs,
+                            "remainingSecs": rem,
+                        }),
+                    );
+                }
+
+                for done in due_timers {
+                    let cfg_mood = state.settings.lock().unwrap().mood.clone();
+                    if done.kind == "focus" {
+                        let add_mins = ((done.duration_secs + 30) / 60).max(1) as u32;
+                        let mut ms = state.mood_state.lock().unwrap();
+                        ms.focus_minutes_today = ms.focus_minutes_today.saturating_add(add_mins);
+                        ms.mood_score = (ms.mood_score + 5).min(100);
+                        save_mood_state(&state.store, &ms);
+                    }
+                    let spoken = if done.kind == "focus" {
+                        resolve_mood_line(&cfg_mood, "focus_done", now_ts as usize)
+                    } else if done.kind == "snooze" {
+                        resolve_mood_line(&cfg_mood, "alarm", now_ts as usize)
+                    } else {
+                        format!("Reminder: {}", done.label)
+                    };
+                    let _ = ensure_overlay_window(&app);
+                    let _ = ensure_bubble_window(&app, true);
+                    let _ = app.emit(
+                        "desktop:timer-fired",
+                        serde_json::json!({
+                            "id": done.id,
+                            "kind": done.kind,
+                            "label": done.label,
+                            "spokenText": spoken,
+                        }),
+                    );
+                    if state.active_timers.lock().unwrap().is_empty() {
+                        let _ = app.emit("desktop:timer-tick", serde_json::Value::Null);
+                    }
+                }
+            }
+
+            // 6. Wall-Clock Alarm Clock (checks HH:MM + repeat schedule once per day)
+            {
+                let now = Local::now();
+                let cur_h = now.hour() as u8;
+                let cur_m = now.minute() as u8;
+                let today_str = now.format("%Y-%m-%d").to_string();
+                let wd = now.weekday();
+
+                let mut fired_alarms: Vec<AlarmEntry> = Vec::new();
+                let mut mutated = false;
+                let mut saved_snapshot = None;
+                {
+                    let mut cfg = state.settings.lock().unwrap();
+                    for alm in &mut cfg.alarms {
+                        if !alm.enabled {
+                            continue;
+                        }
+                        if alm.hour == cur_h
+                            && alm.minute == cur_m
+                            && alarm_matches_weekday(&alm.repeat, wd)
+                            && alm.last_fired_date.as_deref() != Some(today_str.as_str())
+                        {
+                            alm.last_fired_date = Some(today_str.clone());
+                            if alm.repeat == "once" {
+                                alm.enabled = false;
+                            }
+                            fired_alarms.push(alm.clone());
+                            mutated = true;
+                        }
+                    }
+                    if mutated {
+                        if let Ok(saved) = state.store.save(&cfg) {
+                            *cfg = saved.clone();
+                            saved_snapshot = Some(saved);
+                        }
+                    }
+                }
+                if let Some(saved) = saved_snapshot {
+                    let _ = app.emit("desktop:settings-updated", &saved);
+                }
+                for alm in fired_alarms {
+                    let cfg_mood = state.settings.lock().unwrap().mood.clone();
+                    let spoken = if alm.label != "Alarm" {
+                        format!("{} — {}", resolve_mood_line(&cfg_mood, "alarm", cur_m as usize), alm.label)
+                    } else {
+                        resolve_mood_line(&cfg_mood, "alarm", cur_m as usize)
+                    };
+                    let _ = ensure_overlay_window(&app);
+                    let _ = ensure_bubble_window(&app, true);
+                    let _ = app.emit(
+                        "desktop:alarm-fired",
+                        serde_json::json!({
+                            "id": alm.id,
+                            "label": alm.label,
+                            "timeStr": format!("{:02}:{:02}", alm.hour, alm.minute),
+                            "playChime": alm.play_chime,
+                            "speakWakeup": alm.speak_wakeup,
+                            "spokenText": spoken,
+                        }),
+                    );
+                }
+            }
         }
     });
 }
@@ -2678,6 +3299,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let capture_screen = MenuItem::with_id(app, "capture_screen", "Capture Screen & Ask Hana", true, None::<&str>)?;
     let translate_region = MenuItem::with_id(app, "translate_region", "Snip & Translate Screen Region", true, None::<&str>)?;
     let pin_watch = MenuItem::with_id(app, "pin_watch", "Pin & Watch Live Subtitles", true, None::<&str>)?;
+    let ask_clip = MenuItem::with_id(app, "ask_clipboard", "Ask / Translate Clipboard", true, None::<&str>)?;
     let open_studio = MenuItem::with_id(app, "open_studio", "Open Web App in Browser", true, None::<&str>)?;
     let toggle_walk = MenuItem::with_id(app, "toggle_walk", "Toggle Walk Mode", true, None::<&str>)?;
     let stealth_30 = MenuItem::with_id(app, "stealth_30", "Arm Stealth Mode (30 min)", true, None::<&str>)?;
@@ -2694,6 +3316,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &capture_screen,
             &translate_region,
             &pin_watch,
+            &ask_clip,
             &open_studio,
             &toggle_walk,
             &sep,
@@ -2732,6 +3355,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = trigger_region_translate_internal_with_mode(&handle, "watch").await;
+                });
+            }
+            "ask_clipboard" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = trigger_clipboard_ask_internal(&handle).await;
                 });
             }
             "open_studio" => {
@@ -2810,6 +3439,8 @@ fn main() {
         stealth.arm(settings.stealth.duration_minutes);
     }
 
+    let mood_state = load_mood_state(&store);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -2838,6 +3469,8 @@ fn main() {
             pin_watch_last: Mutex::new(None),
             ptt_active: Mutex::new(false),
             active_streak_secs: Mutex::new(0),
+            active_timers: Mutex::new(Vec::new()),
+            mood_state: Mutex::new(mood_state),
         })
         .invoke_handler(tauri::generate_handler![
             desktop_bootstrap,
@@ -2865,6 +3498,18 @@ fn main() {
             quickmenu_close,
             ptt_toggle_command,
             trigger_screen_ask_now,
+            timer_list,
+            timer_start,
+            timer_cancel,
+            alarm_list,
+            alarm_upsert,
+            alarm_delete,
+            alarm_snooze,
+            ask_clipboard_now,
+            mood_get_state,
+            mood_record_event,
+            mood_pick_line,
+            wizard_complete,
             ptt_reset,
             get_app_version,
             check_for_updates,
@@ -2910,6 +3555,10 @@ fn main() {
             }
             // Start hidden Bubble Chat WebSocket bridge so proactive speaking & calendar reminders work immediately
             let _ = ensure_bubble_window(&handle, false);
+            // Show First-Run Setup Wizard on initial install
+            if !settings.first_run_completed {
+                let _ = open_settings_window(&handle);
+            }
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -2934,5 +3583,25 @@ mod tests {
         assert!(is_newer_semver("0.1.0", "desktop-v0.2.0"));
         assert!(!is_newer_semver("0.2.0", "desktop-v0.2.0"));
         assert!(!is_newer_semver("0.2.1", "desktop-v0.2.0"));
+    }
+
+    #[test]
+    fn resolves_custom_mood_overrides_before_presets() {
+        let mut cfg = MoodSettings::default();
+        cfg.preset = "playful".to_string();
+        assert!(resolve_mood_line(&cfg, "morning", 0).contains("Rise and shine"));
+        cfg.custom_morning = "Ohayo Kira!".to_string();
+        assert_eq!(resolve_mood_line(&cfg, "morning", 0), "Ohayo Kira!");
+        cfg.custom_headpat_lines = vec!["Custom pat A".to_string(), "Custom pat B".to_string()];
+        assert_eq!(resolve_mood_line(&cfg, "headpat", 1), "Custom pat B");
+    }
+
+    #[test]
+    fn alarm_repeat_schedule_matches_weekdays_and_weekends() {
+        assert!(alarm_matches_weekday("daily", Weekday::Sat));
+        assert!(alarm_matches_weekday("weekdays", Weekday::Mon));
+        assert!(!alarm_matches_weekday("weekdays", Weekday::Sun));
+        assert!(alarm_matches_weekday("weekends", Weekday::Sat));
+        assert!(!alarm_matches_weekday("weekends", Weekday::Wed));
     }
 }

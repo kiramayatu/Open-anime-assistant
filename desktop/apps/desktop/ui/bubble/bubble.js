@@ -429,10 +429,70 @@ function handleSlashCommand(raw) {
     appendMessage("system", "Bubble chat cleared.");
     return true;
   }
+  if (cmd === "/remind") {
+    // e.g. /remind 15m check oven  OR  /remind 1h30m stand up
+    const m = arg.match(/^(\d+h)?(\d+m)?(\d+s)?\s*(.*)$/i);
+    if (!m || (!m[1] && !m[2] && !m[3])) {
+      appendMessage("system", "Usage: /remind 15m <message> (supports h/m/s, e.g. 10m, 1h30m, 45s)");
+      return true;
+    }
+    const hrs = m[1] ? parseInt(m[1], 10) : 0;
+    const mins = m[2] ? parseInt(m[2], 10) : 0;
+    const secs = m[3] ? parseInt(m[3], 10) : 0;
+    const total = hrs * 3600 + mins * 60 + secs;
+    const label = (m[4] || "").trim() || "Reminder";
+    invoke?.("timer_start", { kind: "reminder", label, durationSecs: Math.max(5, total) })
+      .then(() => appendMessage("system", `⏱ Reminder set for ${[hrs ? hrs + "h" : "", mins ? mins + "m" : "", secs ? secs + "s" : ""].filter(Boolean).join(" ")}: "${label}"`))
+      .catch((err) => appendMessage("system", `Could not set reminder: ${err}`));
+    return true;
+  }
+  if (cmd === "/focus") {
+    if (arg.toLowerCase() === "stop" || arg.toLowerCase() === "off") {
+      invoke?.("timer_cancel", { id: null }).catch(() => {});
+      appendMessage("system", "🍅 Stopped active timer.");
+      return true;
+    }
+    const mins = Math.max(1, Math.min(180, parseInt(arg || "25", 10) || 25));
+    invoke?.("timer_start", { kind: "focus", label: `${mins}m Focus Session`, durationSecs: mins * 60 })
+      .then(() => appendMessage("system", `🍅 Started ${mins}-minute Focus timer!`))
+      .catch((err) => appendMessage("system", `Could not start focus timer: ${err}`));
+    return true;
+  }
+  if (cmd === "/alarm") {
+    // e.g. /alarm 07:30 Wake up
+    const m = arg.match(/^(\d{1,2}):(\d{2})\s*(.*)$/);
+    if (!m) {
+      appendMessage("system", "Usage: /alarm HH:MM [label] (24-hour format, e.g. /alarm 07:30 Morning)");
+      return true;
+    }
+    const hour = Math.min(23, Math.max(0, parseInt(m[1], 10)));
+    const minute = Math.min(59, Math.max(0, parseInt(m[2], 10)));
+    const label = (m[3] || "").trim() || "Alarm";
+    invoke?.("alarm_upsert", {
+      alarm: {
+        id: "",
+        label,
+        hour,
+        minute,
+        repeat: "once",
+        enabled: true,
+        playChime: true,
+        speakWakeup: true,
+        lastFiredDate: null,
+      },
+    })
+      .then(() => appendMessage("system", `⏰ Alarm set for ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")} — "${label}"`))
+      .catch((err) => appendMessage("system", `Could not save alarm: ${err}`));
+    return true;
+  }
+  if (cmd === "/clip") {
+    invoke?.("ask_clipboard_now").catch((err) => appendMessage("system", `Clipboard error: ${err}`));
+    return true;
+  }
   if (cmd === "/help") {
     appendMessage(
       "system",
-      "Commands: /screen [question], /stealth [mins|off], /avatar [chibi|live2d|full], /studio, /settings, /walk, /clear"
+      "Commands: /screen [q], /clip, /focus [mins|stop], /remind 15m <msg>, /alarm HH:MM [label], /stealth [mins|off], /avatar [chibi|live2d|full], /studio, /settings, /walk, /clear"
     );
     return true;
   }
@@ -446,6 +506,7 @@ bubbleForm.addEventListener("submit", async (e) => {
   bubbleInput.value = "";
   if (text.startsWith("/") && handleSlashCommand(text)) return;
 
+  invoke?.("mood_record_event", { kind: "chat" }).catch(() => {});
   appendMessage("user", text);
   state.streamingEl = null;
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -748,7 +809,125 @@ async function init() {
       const lang = ev.payload?.targetLang || "English";
       appendMessage("system", `🌐 Translating selected screen region to ${lang}…`);
     });
+function playGentleChime(repeatCount = 2) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    // Pleasant anime bell arpeggio: C5 -> E5 -> G5 -> C6
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    let t = ctx.currentTime + 0.04;
+    for (let r = 0; r < repeatCount; r++) {
+      for (const freq of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, t);
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.exponentialRampToValueAtTime(0.14, t + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.42);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.45);
+        t += 0.16;
+      }
+      t += 0.25;
+    }
+    setTimeout(() => ctx.close().catch(() => {}), Math.ceil((t - ctx.currentTime + 0.6) * 1000));
+  } catch (_) {}
+}
+
+function renderAlarmOrTimerCard(title, bodyText, labelForSnooze, allowSnooze) {
+  const el = document.createElement("div");
+  el.className = "msg assistant";
+  const h = document.createElement("div");
+  h.style.cssText = "font-weight:700;margin-bottom:4px;";
+  h.textContent = title;
+  const p = document.createElement("div");
+  p.textContent = bodyText;
+  el.append(h, p);
+
+  if (allowSnooze) {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;";
+    const mkBtn = (txt, mins) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = txt;
+      b.style.cssText =
+        "font-size:11px;padding:3px 9px;border-radius:6px;border:1px solid rgba(255,255,255,0.22);background:rgba(244,114,182,0.22);color:inherit;cursor:pointer;";
+      b.addEventListener("click", () => {
+        invoke?.("alarm_snooze", { label: labelForSnooze, minutes: mins })
+          .then(() => {
+            row.innerHTML = `<span style="font-size:11px;opacity:0.75;">Snoozed for ${mins} min ✓</span>`;
+          })
+          .catch(() => {});
+      });
+      return b;
+    };
+    row.append(mkBtn("Snooze 5m", 5), mkBtn("Snooze 10m", 10));
+    el.appendChild(row);
+  }
+  bubbleMessages.appendChild(el);
+  bubbleMessages.scrollTop = bubbleMessages.scrollHeight;
+}
+
+function handleClipboardAskPayload(payload) {
+  if (!payload?.text) return;
+  const text = String(payload.text).trim();
+  const kind = payload.kind || "general";
+  const lang = payload.targetLang || "English";
+  const preview = text.length > 140 ? `${text.slice(0, 140)}…` : text;
+  appendMessage("user", `📋 Clipboard (${kind.replace("_", " ")}): ${preview}`);
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    appendMessage("system", "Not connected to backend. Open ⚙ Settings → Connection first.");
+    return;
+  }
+  let prompt;
+  if (kind === "foreign_text") {
+    prompt = `Translate this copied text naturally into ${lang} (and briefly note any idiom/nuance if helpful):\n\n${text}`;
+  } else if (kind === "code_or_error") {
+    prompt = `Explain this copied code or error concisely and suggest how to fix or use it:\n\n${text}`;
+  } else {
+    prompt = `Briefly summarize or explain this copied text:\n\n${text}`;
+  }
+  state.ws.send(JSON.stringify({ type: "text-input", text: prompt }));
+}
+
     listen("desktop:region-translated", (ev) => renderRegionTranslation(ev.payload));
+    listen("desktop:clipboard-ask", (ev) => handleClipboardAskPayload(ev.payload));
+    listen("desktop:daily-greeting", (ev) => {
+      const txt = ev.payload?.text;
+      if (!txt) return;
+      appendMessage("assistant", `✨ ${txt}`);
+      if (state.settings?.companion?.voiceReactions !== false && invoke) {
+        invoke("pet_speak_reaction", { text: txt }).catch(() => {});
+      }
+    });
+    listen("desktop:timer-fired", (ev) => {
+      const p = ev.payload || {};
+      playGentleChime(2);
+      const isFocus = p.kind === "focus";
+      const title = isFocus ? `🍅 ${p.label || "Focus Session"} Complete!` : `⏱ Reminder: ${p.label || "Time's up!"}`;
+      renderAlarmOrTimerCard(title, p.spokenText || "Time is up!", p.label || "Reminder", true);
+      if (state.settings?.companion?.voiceReactions !== false && p.spokenText && invoke) {
+        invoke("pet_speak_reaction", { text: p.spokenText }).catch(() => {});
+      }
+    });
+    listen("desktop:alarm-fired", (ev) => {
+      const p = ev.payload || {};
+      if (p.playChime !== false) playGentleChime(3);
+      renderAlarmOrTimerCard(
+        `⏰ Alarm ${p.timeStr || ""} — ${p.label || "Alarm"}`,
+        p.spokenText || "Your alarm is ringing!",
+        p.label || "Alarm",
+        true
+      );
+      if (p.speakWakeup !== false && p.spokenText && invoke) {
+        invoke("pet_speak_reaction", { text: p.spokenText }).catch(() => {});
+      }
+    });
     listen("desktop:file-dropped", (ev) => handleDroppedFilePayload(ev.payload));
     listen("desktop:switch-character-config", (ev) => {
       const file = ev.payload?.file;

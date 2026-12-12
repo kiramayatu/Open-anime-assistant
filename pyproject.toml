@@ -5,15 +5,10 @@ description = "Talk to any LLM with hands-free voice interaction, voice interrup
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = [
-    "anthropic>=0.40.0",
-    "azure-cognitiveservices-speech>=1.41.1",
     "chardet>=5.2.0",
     "cryptography>=46.0.0",
-    "cartesia>=2.0.0",
     "edge-tts>=7.0.0",
-    "elevenlabs>=1.0.0",
     "fastapi[standard]>=0.118.0",
-    "groq>=0.13.0",
     "httpx>=0.28.1",
     "langdetect>=1.0.9",
     "loguru>=0.7.2",
@@ -46,6 +41,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cloud = [
+    "anthropic>=0.40.0",
+    "azure-cognitiveservices-speech>=1.41.1",
+    "cartesia>=2.0.0",
+    "elevenlabs>=1.0.0",
+    "groq>=0.13.0",
+]
 bilibili = [
     "aiohttp>=3.13.0",
     "Brotli>=1.1.0",

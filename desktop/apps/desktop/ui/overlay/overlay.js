@@ -726,6 +726,7 @@ async function init() {
     });
     listen("desktop:ptt-start", () => setPttIndicator(true));
     listen("desktop:ptt-stop", () => setPttIndicator(false));
+    listen("desktop:timer-tick", (ev) => updateTimerPill(ev.payload));
     listen("desktop:stealth-updated", (ev) => {
       state.stealthActive = Boolean(ev.payload?.active);
     });
@@ -803,6 +804,60 @@ function setDropIndicator(active) {
   }
 }
 
+let timerPillEl = null;
+let timerRemSecs = 0;
+let timerKind = "focus";
+let timerTickerId = null;
+
+function formatMmSs(totalSecs) {
+  const s = Math.max(0, Math.floor(totalSecs));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+function renderTimerPillText() {
+  if (!timerPillEl) return;
+  const icon = timerKind === "focus" ? "🍅" : timerKind === "snooze" ? "⏰" : "⏱";
+  timerPillEl.textContent = `${icon} ${formatMmSs(timerRemSecs)}`;
+}
+
+function updateTimerPill(payload) {
+  if (!payload || typeof payload.remainingSecs !== "number" || payload.remainingSecs <= 0) {
+    timerRemSecs = 0;
+    if (timerTickerId) {
+      clearInterval(timerTickerId);
+      timerTickerId = null;
+    }
+    if (timerPillEl) timerPillEl.style.display = "none";
+    return;
+  }
+  timerRemSecs = payload.remainingSecs;
+  timerKind = payload.kind || "focus";
+  if (!timerPillEl) {
+    timerPillEl = document.createElement("div");
+    timerPillEl.className = "timer-pill";
+    timerPillEl.title = "Active timer — click companion to open chat";
+    document.body.appendChild(timerPillEl);
+  }
+  timerPillEl.style.display = "block";
+  renderTimerPillText();
+  if (!timerTickerId) {
+    timerTickerId = setInterval(() => {
+      if (timerRemSecs > 0) {
+        timerRemSecs -= 1;
+        renderTimerPillText();
+      } else {
+        clearInterval(timerTickerId);
+        timerTickerId = null;
+        if (timerPillEl) timerPillEl.style.display = "none";
+      }
+    }, 1000);
+  }
+}
+
 function spawnFxParticle(kind, symbol, x, y) {
   const el = document.createElement("span");
   el.className = `fx-particle ${kind}`;
@@ -834,14 +889,15 @@ function setupInteractiveEffects() {
     if ((forceVoice || patStroke > 160) && now - lastPatVoiceTs > 15000) {
       lastPatVoiceTs = now;
       patStroke = 0;
+      if (invoke) {
+        invoke("mood_record_event", { kind: "headpat" }).catch(() => {});
+      }
       if (state.settings?.companion?.voiceReactions !== false && invoke) {
-        const lines = [
-          "Hehe, that feels nice!",
-          "Ehehe, headpats!",
-          "Thank you, that makes me happy!",
-        ];
-        const line = lines[Math.floor(Math.random() * lines.length)];
-        invoke("pet_speak_reaction", { text: line }).catch(() => {});
+        invoke("mood_pick_line", { slot: "headpat" })
+          .then((line) => {
+            if (line) return invoke("pet_speak_reaction", { text: line });
+          })
+          .catch(() => {});
       }
     }
   };

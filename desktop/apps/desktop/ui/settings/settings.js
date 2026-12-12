@@ -85,13 +85,41 @@ function populate(cfg, apiKey) {
   $("hkToggleBubble").value = cfg.hotkeys.toggleBubble;
   $("hkCaptureScreen").value = cfg.hotkeys.captureScreen;
   if ($("hkTranslateRegion")) $("hkTranslateRegion").value = cfg.hotkeys.translateRegion || "Alt+T";
+  if ($("hkAskClipboard")) $("hkAskClipboard").value = cfg.hotkeys.askClipboard || "Alt+C";
   $("hkPushToTalk").value = cfg.hotkeys.pushToTalk;
   if ($("hkPushToTalkMode")) $("hkPushToTalkMode").value = cfg.hotkeys.pushToTalkMode || "toggle";
   $("hkBossKey").value = cfg.hotkeys.bossKey;
   $("launchAtLogin").checked = cfg.hotkeys.launchAtLogin;
+
+  const mood = cfg.mood || {};
+  if ($("moodEnabled")) $("moodEnabled").checked = mood.enabled !== false;
+  if ($("moodLaunchGreeting")) $("moodLaunchGreeting").checked = mood.launchGreeting !== false;
+  if ($("moodPreset")) $("moodPreset").value = mood.preset || "cheerful";
+  if ($("moodCustomMorning")) $("moodCustomMorning").value = mood.customMorning || "";
+  if ($("moodCustomAfternoon")) $("moodCustomAfternoon").value = mood.customAfternoon || "";
+  if ($("moodCustomEvening")) $("moodCustomEvening").value = mood.customEvening || "";
+  if ($("moodCustomNight")) $("moodCustomNight").value = mood.customNight || "";
+  if ($("moodCustomHeadpat")) {
+    $("moodCustomHeadpat").value = Array.isArray(mood.customHeadpatLines)
+      ? mood.customHeadpatLines.join("\n")
+      : "";
+  }
+  if ($("moodCustomFocusDone")) $("moodCustomFocusDone").value = mood.customFocusDoneLine || "";
+  if ($("moodCustomAlarm")) $("moodCustomAlarm").value = mood.customAlarmLine || "";
+
+  cachedAlarms = Array.isArray(cfg.alarms) ? cfg.alarms : [];
+  cachedFirstRunCompleted = Boolean(cfg.firstRunCompleted);
 }
 
+let cachedAlarms = [];
+let cachedFirstRunCompleted = false;
+let cachedSpritePacks = [];
+
 function collect() {
+  const headpatLines = ($("moodCustomHeadpat")?.value || "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
   return {
     connection: {
       serverUrl: $("serverUrl").value.trim(),
@@ -146,11 +174,26 @@ function collect() {
       toggleBubble: $("hkToggleBubble").value.trim(),
       captureScreen: $("hkCaptureScreen").value.trim(),
       translateRegion: ($("hkTranslateRegion")?.value || "Alt+T").trim() || "Alt+T",
+      askClipboard: ($("hkAskClipboard")?.value || "Alt+C").trim() || "Alt+C",
       pushToTalk: $("hkPushToTalk").value.trim(),
       pushToTalkMode: $("hkPushToTalkMode")?.value || "toggle",
       bossKey: $("hkBossKey").value.trim(),
       launchAtLogin: $("launchAtLogin").checked,
     },
+    mood: {
+      enabled: $("moodEnabled") ? $("moodEnabled").checked : true,
+      preset: $("moodPreset")?.value || "cheerful",
+      launchGreeting: $("moodLaunchGreeting") ? $("moodLaunchGreeting").checked : true,
+      customMorning: ($("moodCustomMorning")?.value || "").trim(),
+      customAfternoon: ($("moodCustomAfternoon")?.value || "").trim(),
+      customEvening: ($("moodCustomEvening")?.value || "").trim(),
+      customNight: ($("moodCustomNight")?.value || "").trim(),
+      customHeadpatLines: headpatLines,
+      customFocusDoneLine: ($("moodCustomFocusDone")?.value || "").trim(),
+      customAlarmLine: ($("moodCustomAlarm")?.value || "").trim(),
+    },
+    alarms: cachedAlarms,
+    firstRunCompleted: cachedFirstRunCompleted,
   };
 }
 
@@ -622,9 +665,218 @@ $("btn-open-studio").addEventListener("click", () => {
   invoke?.("studio_open");
 });
 
+// ---------------------------------------------------------------------------
+// Timers, Alarm Clock, Mood Stats & First-Run Setup Wizard
+// ---------------------------------------------------------------------------
+function renderMoodStats(ms) {
+  if (!ms) return;
+  if ($("mood-stat-label")) $("mood-stat-label").textContent = ms.moodLabel || "Happy 😊";
+  if ($("mood-stat-score")) $("mood-stat-score").textContent = `${ms.moodScore ?? 72} / 100`;
+  if ($("mood-stat-pats")) $("mood-stat-pats").textContent = String(ms.headpatsToday ?? 0);
+  if ($("mood-stat-focus")) $("mood-stat-focus").textContent = `${ms.focusMinutesToday ?? 0}m`;
+}
+
+function renderAlarms(alarms) {
+  cachedAlarms = Array.isArray(alarms) ? alarms : [];
+  const listEl = $("alarm-list");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (cachedAlarms.length === 0) {
+    listEl.innerHTML = '<div class="hint">No alarms set yet. Add a time above or type <code>/alarm 07:30 Wake up</code> in Bubble Chat.</div>';
+    return;
+  }
+  for (const alm of cachedAlarms) {
+    const row = document.createElement("div");
+    row.className = "alarm-item";
+
+    const time = document.createElement("div");
+    time.className = "alarm-time";
+    time.textContent = `${String(alm.hour).padStart(2, "0")}:${String(alm.minute).padStart(2, "0")}`;
+
+    const meta = document.createElement("div");
+    meta.className = "alarm-meta";
+    const lbl = document.createElement("div");
+    lbl.style.fontWeight = "600";
+    lbl.textContent = alm.label || "Alarm";
+    const sub = document.createElement("div");
+    sub.className = "hint";
+    sub.textContent = `${alm.repeat || "daily"} · ${alm.playChime !== false ? "Chime" : "Silent"}${alm.speakWakeup !== false ? " + Voice" : ""}`;
+    meta.append(lbl, sub);
+
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = Boolean(alm.enabled);
+    toggle.title = "Enable / Disable alarm";
+    toggle.addEventListener("change", async () => {
+      const updated = await invoke?.("alarm_upsert", { alarm: { ...alm, enabled: toggle.checked } }).catch(() => null);
+      if (updated) renderAlarms(updated);
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "sprite-btn";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      const updated = await invoke?.("alarm_delete", { id: alm.id }).catch(() => null);
+      if (updated) renderAlarms(updated);
+    });
+
+    row.append(time, meta, toggle, delBtn);
+    listEl.appendChild(row);
+  }
+}
+
+$("btn-focus-25")?.addEventListener("click", async () => {
+  await invoke?.("timer_start", { kind: "focus", label: "25m Focus Session", durationSecs: 25 * 60 }).catch(() => {});
+  if ($("timer-live-status")) $("timer-live-status").textContent = "Started 25m Focus timer ✓";
+});
+$("btn-focus-50")?.addEventListener("click", async () => {
+  await invoke?.("timer_start", { kind: "focus", label: "50m Deep Focus", durationSecs: 50 * 60 }).catch(() => {});
+  if ($("timer-live-status")) $("timer-live-status").textContent = "Started 50m Focus timer ✓";
+});
+$("btn-timer-stop")?.addEventListener("click", async () => {
+  await invoke?.("timer_cancel", { id: null }).catch(() => {});
+  if ($("timer-live-status")) $("timer-live-status").textContent = "Active timers cleared.";
+});
+
+$("btn-alarm-add")?.addEventListener("click", async () => {
+  if (!invoke) return;
+  const val = ($("alarmTimeInput")?.value || "07:30").split(":");
+  const hour = Math.min(23, Math.max(0, parseInt(val[0] || "7", 10) || 0));
+  const minute = Math.min(59, Math.max(0, parseInt(val[1] || "30", 10) || 0));
+  const label = ($("alarmLabelInput")?.value || "").trim() || "Alarm";
+  const repeat = $("alarmRepeatInput")?.value || "daily";
+  const playChime = $("alarmChimeInput") ? $("alarmChimeInput").checked : true;
+  const speakWakeup = $("alarmVoiceInput") ? $("alarmVoiceInput").checked : true;
+  try {
+    const updated = await invoke("alarm_upsert", {
+      alarm: {
+        id: "",
+        label,
+        hour,
+        minute,
+        repeat,
+        enabled: true,
+        playChime,
+        speakWakeup,
+        lastFiredDate: null,
+      },
+    });
+    renderAlarms(updated);
+    if ($("alarmLabelInput")) $("alarmLabelInput").value = "";
+  } catch (err) {
+    if ($("timer-live-status")) $("timer-live-status").textContent = `Alarm error: ${err}`;
+  }
+});
+
+// 3-Step First-Run Setup Wizard
+let wizStep = 1;
+function showWizardStep(step) {
+  wizStep = Math.max(1, Math.min(3, step));
+  const titles = {
+    1: "Step 1 of 3 — Connect to your backend server",
+    2: "Step 2 of 3 — Choose your starter sprite pack",
+    3: "Step 3 of 3 — Mood preset & quick hotkeys",
+  };
+  if ($("wizard-step-sub")) $("wizard-step-sub").textContent = titles[wizStep];
+  for (let i = 1; i <= 3; i++) {
+    $(`wiz-step-${i}`)?.classList.toggle("hidden", i !== wizStep);
+  }
+  if ($("btn-wiz-back")) $("btn-wiz-back").style.visibility = wizStep > 1 ? "visible" : "hidden";
+  if ($("btn-wiz-next")) $("btn-wiz-next").textContent = wizStep === 3 ? "Finish Setup ✓" : "Next →";
+}
+
+function openWizard() {
+  if ($("wizServerUrl")) $("wizServerUrl").value = $("serverUrl")?.value || "http://127.0.0.1:12393";
+  if ($("wizApiKey")) $("wizApiKey").value = $("apiKey")?.value || "";
+  if ($("wizMoodPreset")) $("wizMoodPreset").value = $("moodPreset")?.value || "cheerful";
+
+  const grid = $("wiz-pack-grid");
+  if (grid) {
+    grid.innerHTML = "";
+    for (const pack of cachedSpritePacks) {
+      const card = document.createElement("div");
+      card.className = `pack-card${pack.active ? " active" : ""}`;
+      const thumb = document.createElement("div");
+      thumb.className = "pack-thumb";
+      if (pack.previewDataUrl) {
+        const img = document.createElement("img");
+        img.src = pack.previewDataUrl;
+        img.alt = pack.displayName;
+        thumb.appendChild(img);
+      } else {
+        thumb.textContent = "✨";
+      }
+      const info = document.createElement("div");
+      info.className = "pack-info";
+      const nm = document.createElement("div");
+      nm.className = "pack-name";
+      nm.textContent = pack.displayName;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = pack.active ? "sprite-btn" : "sprite-btn primary";
+      btn.textContent = pack.active ? "Selected ✓" : "Choose";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "Applying…";
+        try {
+          await invoke?.("pet_apply_sprite_pack", { packId: pack.id });
+          cachedSpritePacks = await invoke?.("pet_list_sprite_packs").catch(() => cachedSpritePacks);
+          renderSpritePacks(cachedSpritePacks);
+          openWizard();
+          showWizardStep(2);
+        } catch (_) {
+          btn.disabled = false;
+          btn.textContent = "Choose";
+        }
+      });
+      info.append(nm, btn);
+      card.append(thumb, info);
+      grid.appendChild(card);
+    }
+  }
+  $("wizard-backdrop")?.classList.remove("hidden");
+  showWizardStep(1);
+}
+
+async function finishWizard() {
+  if ($("wizServerUrl")?.value?.trim()) $("serverUrl").value = $("wizServerUrl").value.trim();
+  if ($("wizApiKey")) $("apiKey").value = $("wizApiKey").value;
+  if ($("wizMoodPreset") && $("moodPreset")) $("moodPreset").value = $("wizMoodPreset").value;
+  cachedFirstRunCompleted = true;
+  $("wizard-backdrop")?.classList.add("hidden");
+  try {
+    await invoke?.("api_key_set", { apiKey: $("apiKey").value.trim() });
+    await invoke?.("settings_save", { settings: collect() });
+    await invoke?.("wizard_complete");
+  } catch (_) {}
+}
+
+$("btn-rerun-wizard")?.addEventListener("click", () => openWizard());
+$("btn-wizard-skip")?.addEventListener("click", () => finishWizard());
+$("btn-wiz-back")?.addEventListener("click", () => showWizardStep(wizStep - 1));
+$("btn-wiz-next")?.addEventListener("click", () => {
+  if (wizStep < 3) showWizardStep(wizStep + 1);
+  else finishWizard();
+});
+$("btn-wiz-test")?.addEventListener("click", async () => {
+  const st = $("wiz-test-status");
+  if (st) st.textContent = "Testing…";
+  try {
+    const res = await invoke("settings_test_connection", {
+      serverUrl: ($("wizServerUrl")?.value || "http://127.0.0.1:12393").trim(),
+      apiKey: ($("wizApiKey")?.value || "").trim(),
+      acceptSelfSignedTls: $("acceptSelfSignedTls")?.checked || false,
+    });
+    if (st) st.textContent = res.ok ? `Connected (${res.latencyMs} ms) ✓` : res.message;
+  } catch (err) {
+    if (st) st.textContent = String(err);
+  }
+});
+
 async function init() {
   if (!invoke) return;
-  const [cfg, key, st, inv, packs, mons, cacheSnap, charRes] = await Promise.all([
+  const [cfg, key, st, inv, packs, mons, cacheSnap, charRes, moodSt] = await Promise.all([
     invoke("settings_get"),
     invoke("api_key_get"),
     invoke("stealth_status"),
@@ -633,8 +885,10 @@ async function init() {
     invoke("os_list_monitors").catch(() => []),
     invoke("screen_cache_get").catch(() => null),
     invoke("backend_list_character_configs").catch(() => null),
+    invoke("mood_get_state").catch(() => null),
   ]);
   backendCharacterConfigs = Array.isArray(charRes?.configs) ? charRes.configs : [];
+  cachedSpritePacks = Array.isArray(packs) ? packs : [];
   const sel = $("monitorIndex");
   if (sel && Array.isArray(mons)) {
     sel.innerHTML = '<option value="">Auto (Drag Between Monitors)</option>';
@@ -650,6 +904,8 @@ async function init() {
   renderSpritePacks(packs);
   renderSpriteInventory(inv);
   renderScreenCacheStatus(cacheSnap);
+  renderMoodStats(moodSt);
+  renderAlarms(cfg.alarms || []);
   const verLine = $("update-version-line");
   if (verLine) {
     invoke("get_app_version")
@@ -657,6 +913,9 @@ async function init() {
         verLine.textContent = `Installed: v${v}`;
       })
       .catch(() => {});
+  }
+  if (!cfg.firstRunCompleted) {
+    openWizard();
   }
 }
 

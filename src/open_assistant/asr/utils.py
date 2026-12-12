@@ -63,8 +63,15 @@ def download_and_extract(url: str, output_dir: str) -> Path:
     # Create the output directory if it doesn't exist
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
-    # Get the file name from the URL
-    file_name = url.split("/")[-1]
+    # Validate URL scheme & sanitize filename
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("https", "http"):
+        raise ValueError(f"Unsupported download URL scheme: {parsed.scheme!r}")
+    file_name = os.path.basename(parsed.path.rstrip("/"))
+    if not file_name or file_name in (".", ".."):
+        raise ValueError(f"Invalid archive filename derived from URL: {url!r}")
     file_path = os.path.join(output_dir, file_name)
 
     # Extract the root directory name from the filename (removing .tar.bz2)
@@ -80,7 +87,7 @@ def download_and_extract(url: str, output_dir: str) -> Path:
 
     # Download the file
     logger.info(f"🏃‍♂️Downloading {url} to {file_path}...")
-    response = requests.get(url, stream=True)
+    response = requests.get(url, stream=True, timeout=(15, 300))
     response.raise_for_status()  # Raise an error for bad status codes
     total_size = int(response.headers.get("content-length", 0))
     logger.debug(f"Total file size: {total_size / 1024 / 1024:.2f} MB")
@@ -101,11 +108,11 @@ def download_and_extract(url: str, output_dir: str) -> Path:
 
     logger.info(f"Downloaded {file_name} successfully.")
 
-    # Extract the tar.bz2 file
+    # Extract the tar.bz2 file safely (prevents Tar-Slip path traversal & malicious symlinks)
     if file_name.endswith(".tar.bz2"):
         logger.info(f"Extracting {file_name}...")
         with tarfile.open(file_path, "r:bz2") as tar:
-            tar.extractall(path=output_dir)
+            _safe_extract_tar(tar, Path(output_dir))
         logger.info("Extraction completed.")
 
         # Delete the compressed file
@@ -149,7 +156,7 @@ def check_and_extract_local_file(url: str, output_dir: str) -> Path | None:
         try:
             logger.info("⏳ Extracting archive file...")
             with tarfile.open(compressed_path, "r:bz2") as tar:
-                tar.extractall(path=output_dir)
+                _safe_extract_tar(tar, Path(output_dir))
             logger.success(f"Extracted archive to the path: {extracted_dir}")
             os.remove(compressed_path)  # Remove the compressed file
             return extracted_dir
@@ -159,6 +166,22 @@ def check_and_extract_local_file(url: str, output_dir: str) -> Path | None:
 
     logger.warning(f"Local file not found or not a tar.bz2 archive: {compressed_path}")
     return None
+
+
+def _safe_extract_tar(tar: tarfile.TarFile, dest_dir: Path) -> None:
+    """Safely extract tar archive entries inside dest_dir without allowing traversal or link escapes."""
+    dest_root = dest_dir.resolve()
+    safe_members = []
+    for member in tar.getmembers():
+        if member.issym() or member.islnk() or member.isdev():
+            raise ValueError(f"Refusing to extract unsafe link/device entry: {member.name}")
+        target_path = (dest_root / member.name).resolve()
+        try:
+            target_path.relative_to(dest_root)
+        except ValueError as exc:
+            raise ValueError(f"Tar archive path traversal detected: {member.name}") from exc
+        safe_members.append(member)
+    tar.extractall(path=dest_root, members=safe_members)
 
 
 if __name__ == "__main__":

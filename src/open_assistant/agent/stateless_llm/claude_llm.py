@@ -7,7 +7,12 @@ import json
 from typing import AsyncIterator, List, Dict, Any
 
 from loguru import logger
-from anthropic import AsyncAnthropic, NOT_GIVEN
+
+try:
+    from anthropic import AsyncAnthropic, NOT_GIVEN
+except ImportError:  # Optional `cloud` extra
+    AsyncAnthropic = None  # type: ignore[assignment]
+    NOT_GIVEN = None  # type: ignore[assignment]
 
 from .stateless_llm_interface import StatelessLLMInterface
 
@@ -33,6 +38,10 @@ class AsyncLLM(StatelessLLMInterface):
         self.system = system
 
         # Initialize Claude client
+        if AsyncAnthropic is None:
+            raise ImportError(
+                "The 'anthropic' package is not installed. Install optional cloud SDKs via: uv pip install -e '.[cloud]'"
+            )
         self.client = AsyncAnthropic(
             api_key=llm_api_key, base_url=base_url if base_url else None
         )

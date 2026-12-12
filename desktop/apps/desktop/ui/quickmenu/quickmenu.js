@@ -3,9 +3,11 @@ const invoke = window.__TAURI__?.core?.invoke;
 const packsEl = document.getElementById("qm-packs");
 const lblWatch = document.getElementById("lbl-watch");
 const lblStealth = document.getElementById("lbl-stealth");
+const lblFocus = document.getElementById("lbl-focus");
 
 let watchActive = false;
 let stealthActive = false;
+let activeFocusId = "";
 
 async function closeMenu() {
   await invoke?.("quickmenu_close").catch(() => {});
@@ -14,16 +16,22 @@ async function closeMenu() {
 async function init() {
   if (!invoke) return;
   try {
-    const [packs, watchSt, stealthSt] = await Promise.all([
+    const [packs, watchSt, stealthSt, timers] = await Promise.all([
       invoke("pet_list_sprite_packs").catch(() => []),
       invoke("pin_watch_status").catch(() => ({ active: false })),
       invoke("stealth_status").catch(() => ({ active: false })),
+      invoke("timer_list").catch(() => []),
     ]);
 
     watchActive = Boolean(watchSt?.active);
     stealthActive = Boolean(stealthSt?.active);
+    const focusTmr = Array.isArray(timers) ? timers.find((t) => t.kind === "focus") : null;
+    activeFocusId = focusTmr ? focusTmr.id : "";
     if (lblWatch) {
       lblWatch.textContent = watchActive ? "Stop Live Subtitles" : "Pin & Watch Subtitles";
+    }
+    if (lblFocus) {
+      lblFocus.textContent = activeFocusId ? "Stop Focus Timer" : "Start 25m Focus Timer";
     }
     if (lblStealth) {
       lblStealth.textContent = stealthActive ? "Disarm Stealth Mode" : "Arm Stealth Mode";
@@ -66,6 +74,10 @@ document.querySelectorAll(".qm-item[data-act]").forEach((btn) => {
     else if (act === "watch") {
       if (watchActive) await invoke("stop_pin_watch").catch(() => {});
       else await invoke("start_pin_watch_region").catch(() => {});
+    } else if (act === "clipboard") await invoke("ask_clipboard_now").catch(() => {});
+    else if (act === "focus") {
+      if (activeFocusId) await invoke("timer_cancel", { id: activeFocusId }).catch(() => {});
+      else await invoke("timer_start", { kind: "focus", label: "Focus Session", durationSecs: 25 * 60 }).catch(() => {});
     } else if (act === "ptt") await invoke("ptt_toggle_command").catch(() => {});
     else if (act === "screen") await invoke("trigger_screen_ask_now").catch(() => {});
     else if (act === "walk") await invoke("pet_toggle_walk").catch(() => {});

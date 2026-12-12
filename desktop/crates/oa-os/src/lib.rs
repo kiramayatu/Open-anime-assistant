@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod clipboard;
 pub mod foreground;
 pub mod idle;
 pub mod media;

@@ -21,6 +21,12 @@ pub struct DesktopSettings {
     pub stealth: StealthSettings,
     #[serde(default)]
     pub hotkeys: HotkeySettings,
+    #[serde(default)]
+    pub mood: MoodSettings,
+    #[serde(default)]
+    pub alarms: Vec<AlarmEntry>,
+    #[serde(default)]
+    pub first_run_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,8 +145,81 @@ fn default_translate_hotkey() -> String {
     "Alt+T".to_string()
 }
 
+fn default_clipboard_hotkey() -> String {
+    "Alt+C".to_string()
+}
+
 fn default_ptt_mode() -> String {
     "toggle".to_string()
+}
+
+fn default_mood_preset() -> String {
+    "cheerful".to_string()
+}
+
+fn default_alarm_repeat() -> String {
+    "daily".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AlarmEntry {
+    pub id: String,
+    pub label: String,
+    pub hour: u8,
+    pub minute: u8,
+    #[serde(default = "default_alarm_repeat")]
+    pub repeat: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub play_chime: bool,
+    #[serde(default = "default_true")]
+    pub speak_wakeup: bool,
+    #[serde(default)]
+    pub last_fired_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MoodSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_mood_preset")]
+    pub preset: String,
+    #[serde(default = "default_true")]
+    pub launch_greeting: bool,
+    #[serde(default)]
+    pub custom_morning: String,
+    #[serde(default)]
+    pub custom_afternoon: String,
+    #[serde(default)]
+    pub custom_evening: String,
+    #[serde(default)]
+    pub custom_night: String,
+    #[serde(default)]
+    pub custom_headpat_lines: Vec<String>,
+    #[serde(default)]
+    pub custom_focus_done_line: String,
+    #[serde(default)]
+    pub custom_alarm_line: String,
+}
+
+impl Default for MoodSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preset: default_mood_preset(),
+            launch_greeting: true,
+            custom_morning: String::new(),
+            custom_afternoon: String::new(),
+            custom_evening: String::new(),
+            custom_night: String::new(),
+            custom_headpat_lines: Vec::new(),
+            custom_focus_done_line: String::new(),
+            custom_alarm_line: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -213,6 +292,8 @@ pub struct HotkeySettings {
     pub launch_at_login: bool,
     #[serde(default = "default_translate_hotkey")]
     pub translate_region: String,
+    #[serde(default = "default_clipboard_hotkey")]
+    pub ask_clipboard: String,
     #[serde(default = "default_ptt_mode")]
     pub push_to_talk_mode: String,
 }
@@ -226,6 +307,7 @@ impl Default for HotkeySettings {
             boss_key: "Ctrl+Shift+H".to_string(),
             launch_at_login: false,
             translate_region: default_translate_hotkey(),
+            ask_clipboard: default_clipboard_hotkey(),
             push_to_talk_mode: default_ptt_mode(),
         }
     }
@@ -258,6 +340,25 @@ impl DesktopSettings {
         }
         if !matches!(self.hotkeys.push_to_talk_mode.as_str(), "hold" | "toggle") {
             self.hotkeys.push_to_talk_mode = default_ptt_mode();
+        }
+        if !matches!(
+            self.mood.preset.as_str(),
+            "cheerful" | "calm" | "playful" | "focused" | "custom"
+        ) {
+            self.mood.preset = default_mood_preset();
+        }
+        for alarm in &mut self.alarms {
+            alarm.hour = alarm.hour.min(23);
+            alarm.minute = alarm.minute.min(59);
+            if !matches!(
+                alarm.repeat.as_str(),
+                "once" | "daily" | "weekdays" | "weekends"
+            ) {
+                alarm.repeat = default_alarm_repeat();
+            }
+            if alarm.label.trim().is_empty() {
+                alarm.label = "Alarm".to_string();
+            }
         }
         self.stealth.duration_minutes = self.stealth.duration_minutes.min(480);
     }
