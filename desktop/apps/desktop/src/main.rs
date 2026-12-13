@@ -7,7 +7,15 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use chrono::{DateTime, Datelike, Local, Timelike, Weekday};
+mod mood_alarms;
+mod sprites;
+mod updater;
+
+use chrono::{DateTime, Datelike, Local, Timelike};
+use mood_alarms::{
+    alarm_matches_weekday, current_day_slot, custom_alarm_sound_path, load_mood_state, load_todos,
+    resolve_mood_line, save_mood_state, save_todos, ActiveTimer, CompanionMoodState, TodoItem,
+};
 use oa_client::{build_ws_url, test_connection, ClientConfig, ConnectionTestResult};
 use oa_os::backend::{find_backend_root, is_local_server_url, BackendProcess};
 use oa_os::clipboard::{classify_clipboard_text, read_clipboard_text};
@@ -20,8 +28,14 @@ use oa_os::screenshot::{
 use oa_os::stealth::{detect_active_meeting_or_screenshare, StealthController, StealthStatus};
 use oa_pet::bubble::BubbleState;
 use oa_pet::walker::{WalkerState, WorkArea};
-use oa_settings::{AlarmEntry, DesktopSettings, MoodSettings, SettingsStore};
-use serde::{Deserialize, Serialize};
+use oa_settings::{AlarmEntry, DesktopSettings, SettingsStore};
+use serde::Serialize;
+use sprites::{
+    build_stored_zip, custom_sprite_path, delete_user_sprite_pack, discover_sprite_packs,
+    encode_sprite_data_url, read_sprite_meta, sanitize_pack_id, user_sprite_packs_dir,
+    write_sprite_meta, SPRITE_SLOTS,
+};
+use updater::{check_for_updates, get_app_version, open_external_url};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,40 +73,6 @@ struct AppState {
     active_streak_secs: Mutex<u64>,
     active_timers: Mutex<Vec<ActiveTimer>>,
     mood_state: Mutex<CompanionMoodState>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ActiveTimer {
-    id: String,
-    kind: String, // "focus" | "reminder" | "snooze"
-    label: String,
-    duration_secs: u64,
-    ends_at_ts: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CompanionMoodState {
-    date: String,
-    headpats_today: u32,
-    focus_minutes_today: u32,
-    chats_today: u32,
-    mood_score: u32, // 0..100
-    last_greeting_slot: String,
-}
-
-impl Default for CompanionMoodState {
-    fn default() -> Self {
-        Self {
-            date: Local::now().format("%Y-%m-%d").to_string(),
-            headpats_today: 0,
-            focus_minutes_today: 0,
-            chats_today: 0,
-            mood_score: 72,
-            last_greeting_slot: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -514,40 +494,6 @@ fn open_studio_window(_app: &AppHandle, state: &AppState) -> tauri::Result<()> {
     Ok(())
 }
 
-fn custom_sprite_path(store: &SettingsStore, slot: Option<&str>) -> std::path::PathBuf {
-    let fname = match slot.unwrap_or("idle") {
-        "walk" => "custom_sprite_walk.txt",
-        "sit" => "custom_sprite_sit.txt",
-        "sleep" => "custom_sprite_sleep.txt",
-        "drag" => "custom_sprite_drag.txt",
-        "fall" => "custom_sprite_fall.txt",
-        "talk" => "custom_sprite_talk.txt",
-        _ => "custom_sprite.txt",
-    };
-    store.settings_path().with_file_name(fname)
-}
-
-fn custom_sprite_meta_path(store: &SettingsStore) -> std::path::PathBuf {
-    store.settings_path().with_file_name("custom_sprite_meta.json")
-}
-
-fn read_sprite_meta(store: &SettingsStore) -> std::collections::HashMap<String, String> {
-    std::fs::read_to_string(custom_sprite_meta_path(store))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn write_sprite_meta(
-    store: &SettingsStore,
-    meta: &std::collections::HashMap<String, String>,
-) {
-    let path = custom_sprite_meta_path(store);
-    if let Ok(json) = serde_json::to_string_pretty(meta) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
 #[tauri::command]
 fn pet_save_custom_sprite(
     app: AppHandle,
@@ -626,208 +572,6 @@ fn pet_sprite_inventory(state: State<'_, AppState>) -> serde_json::Value {
         );
     }
     serde_json::Value::Object(map)
-}
-
-const SPRITE_SLOTS: [&str; 7] = ["idle", "walk", "sit", "talk", "sleep", "drag", "fall"];
-
-fn user_sprite_packs_dir(store: &SettingsStore) -> std::path::PathBuf {
-    store.settings_path().with_file_name("sprite_packs")
-}
-
-fn locate_builtin_sprites_dir() -> Option<std::path::PathBuf> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("desktop").join("assets").join("sprites"));
-        candidates.push(cwd.join("assets").join("sprites"));
-        if let Some(p) = cwd.parent() {
-            candidates.push(p.join("desktop").join("assets").join("sprites"));
-            candidates.push(p.join("assets").join("sprites"));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(5) {
-            candidates.push(ancestor.join("assets").join("sprites"));
-            candidates.push(ancestor.join("desktop").join("assets").join("sprites"));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_dir())
-}
-
-fn find_pose_file_in_dir(dir: &std::path::Path, slot: &str) -> Option<std::path::PathBuf> {
-    let patterns = [
-        format!("{slot}_animated.webp"),
-        format!("{slot}_animated.gif"),
-        format!("{slot}.webp"),
-        format!("{slot}.gif"),
-        format!("{slot}.png"),
-    ];
-    for name in patterns {
-        let candidate = dir.join(&name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn encode_sprite_data_url(path: &std::path::Path) -> Result<String, String> {
-    use base64::Engine as _;
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    if bytes.len() > 12 * 1024 * 1024 {
-        return Err("Sprite image exceeds 12 MB limit.".to_string());
-    }
-    let mime = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        _ => "application/octet-stream",
-    };
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(format!("data:{mime};base64,{b64}"))
-}
-
-fn humanize_pack_name(raw: &str) -> String {
-    raw.split(['_', '-'])
-        .filter(|s| !s.is_empty())
-        .map(|word| {
-            let mut chars = word.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn sanitize_pack_id(raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = clean.trim_matches('_').to_string();
-    if trimmed.is_empty() {
-        "custom_pack".to_string()
-    } else {
-        trimmed
-    }
-}
-
-struct DiscoveredSpritePack {
-    id: String,
-    display_name: String,
-    source: &'static str,
-    dir: std::path::PathBuf,
-    poses: std::collections::HashMap<String, std::path::PathBuf>,
-}
-
-fn discover_sprite_packs(store: &SettingsStore) -> Vec<DiscoveredSpritePack> {
-    let mut packs = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-
-    if let Some(root) = locate_builtin_sprites_dir() {
-        // 1. Root directory itself (Hana Default)
-        let mut root_poses = std::collections::HashMap::new();
-        for slot in SPRITE_SLOTS {
-            if let Some(p) = find_pose_file_in_dir(&root, slot) {
-                root_poses.insert(slot.to_string(), p);
-            }
-        }
-        if !root_poses.is_empty() {
-            seen_ids.insert("hana_default".to_string());
-            packs.push(DiscoveredSpritePack {
-                id: "hana_default".to_string(),
-                display_name: "Hana (Default)".to_string(),
-                source: "builtin",
-                dir: root.clone(),
-                poses: root_poses,
-            });
-        }
-
-        // 2. Subfolders under desktop/assets/sprites/ (e.g. isekaijoucho_sunflower)
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            let mut subdirs: Vec<std::path::PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            for sub in subdirs {
-                let Some(name) = sub.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if name.eq_ignore_ascii_case("frames") || name.starts_with('.') {
-                    continue;
-                }
-                let mut poses = std::collections::HashMap::new();
-                for slot in SPRITE_SLOTS {
-                    if let Some(p) = find_pose_file_in_dir(&sub, slot) {
-                        poses.insert(slot.to_string(), p);
-                    }
-                }
-                if !poses.is_empty() {
-                    let id = sanitize_pack_id(name);
-                    if seen_ids.insert(id.clone()) {
-                        packs.push(DiscoveredSpritePack {
-                            id,
-                            display_name: humanize_pack_name(name),
-                            source: "local",
-                            dir: sub,
-                            poses,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. User-imported packs in <config_dir>/sprite_packs/
-    let user_dir = user_sprite_packs_dir(store);
-    if let Ok(entries) = std::fs::read_dir(&user_dir) {
-        let mut subdirs: Vec<std::path::PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        subdirs.sort();
-        for sub in subdirs {
-            let Some(name) = sub.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let mut poses = std::collections::HashMap::new();
-            for slot in SPRITE_SLOTS {
-                if let Some(p) = find_pose_file_in_dir(&sub, slot) {
-                    poses.insert(slot.to_string(), p);
-                }
-            }
-            if !poses.is_empty() {
-                let id = format!("user_{}", sanitize_pack_id(name));
-                if seen_ids.insert(id.clone()) {
-                    packs.push(DiscoveredSpritePack {
-                        id,
-                        display_name: humanize_pack_name(name),
-                        source: "imported",
-                        dir: sub,
-                        poses,
-                    });
-                }
-            }
-        }
-    }
-
-    packs
 }
 
 #[tauri::command]
@@ -1044,6 +788,55 @@ fn pet_import_sprite_pack(
 
     let pack_id = format!("user_{clean_name}");
     pet_apply_sprite_pack(app, state, pack_id)
+}
+
+#[tauri::command]
+fn pet_delete_sprite_pack(
+    state: State<'_, AppState>,
+    pack_id: String,
+) -> Result<(), String> {
+    delete_user_sprite_pack(&state.store, &pack_id)?;
+    if let Ok(mut cfg) = state.settings.lock() {
+        cfg.companion.sprite_pack_personas.remove(&pack_id);
+        let _ = state.store.save(&cfg);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn pet_export_sprite_pack_zip(
+    state: State<'_, AppState>,
+    pack_id: String,
+) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    let packs = discover_sprite_packs(&state.store);
+    let pack = packs
+        .into_iter()
+        .find(|p| p.id == pack_id)
+        .ok_or_else(|| format!("Sprite pack '{pack_id}' not found."))?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for slot in SPRITE_SLOTS {
+        if let Some(path) = pack.poses.get(slot) {
+            if let Ok(bytes) = std::fs::read(path) {
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(slot)
+                    .to_string();
+                entries.push((fname, bytes));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err("Sprite pack has no files to export.".to_string());
+    }
+    let zip_bytes = build_stored_zip(&entries);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&zip_bytes);
+    Ok(serde_json::json!({
+        "fileName": format!("{}.zip", sanitize_pack_id(&pack.id)),
+        "base64": b64,
+        "byteLen": zip_bytes.len(),
+    }))
 }
 
 #[tauri::command]
@@ -2237,14 +2030,6 @@ fn trigger_screen_ask_now(app: AppHandle) {
 // ---------------------------------------------------------------------------
 // Focus Timer, Local Reminders & Wall-Clock Alarm Clock
 // ---------------------------------------------------------------------------
-fn alarm_matches_weekday(repeat: &str, wd: Weekday) -> bool {
-    match repeat {
-        "weekdays" => !matches!(wd, Weekday::Sat | Weekday::Sun),
-        "weekends" => matches!(wd, Weekday::Sat | Weekday::Sun),
-        _ => true,
-    }
-}
-
 #[tauri::command]
 fn timer_list(state: State<'_, AppState>) -> Vec<serde_json::Value> {
     let now_ts = Local::now().timestamp();
@@ -2440,139 +2225,6 @@ async fn ask_clipboard_now(app: AppHandle) -> Result<(), String> {
     trigger_clipboard_ask_internal(&app).await
 }
 
-// ---------------------------------------------------------------------------
-// Customizable Companion Mood & Daily Bond System + First-Run Setup Wizard
-// ---------------------------------------------------------------------------
-fn mood_state_path(store: &SettingsStore) -> std::path::PathBuf {
-    store.settings_path().with_file_name("companion_mood.json")
-}
-
-fn load_mood_state(store: &SettingsStore) -> CompanionMoodState {
-    let today = Local::now().format("%Y-%m-%d").to_string();
-    let loaded: CompanionMoodState = std::fs::read_to_string(mood_state_path(store))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if loaded.date != today {
-        // Carry over gentle warm baseline mood into the new day
-        CompanionMoodState {
-            date: today,
-            headpats_today: 0,
-            focus_minutes_today: 0,
-            chats_today: 0,
-            mood_score: loaded.mood_score.clamp(65, 85),
-            last_greeting_slot: String::new(),
-        }
-    } else {
-        loaded
-    }
-}
-
-fn save_mood_state(store: &SettingsStore, st: &CompanionMoodState) {
-    let path = mood_state_path(store);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(st) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
-fn resolve_mood_line(cfg: &MoodSettings, slot: &str, seed: usize) -> String {
-    // 1. User custom override takes highest priority
-    let custom = match slot {
-        "morning" => cfg.custom_morning.trim(),
-        "afternoon" => cfg.custom_afternoon.trim(),
-        "evening" => cfg.custom_evening.trim(),
-        "night" => cfg.custom_night.trim(),
-        "focus_done" => cfg.custom_focus_done_line.trim(),
-        "alarm" => cfg.custom_alarm_line.trim(),
-        "headpat" => {
-            let valid: Vec<&str> = cfg
-                .custom_headpat_lines
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !valid.is_empty() {
-                return valid[seed % valid.len()].to_string();
-            }
-            ""
-        }
-        _ => "",
-    };
-    if !custom.is_empty() {
-        return custom.to_string();
-    }
-
-    // 2. Built-in mood preset packs
-    let preset = cfg.preset.as_str();
-    match (preset, slot) {
-        ("calm", "morning") => "Good morning. Take your time easing into today — I'm right here with you.".to_string(),
-        ("calm", "afternoon") => "Good afternoon. Let's keep a gentle, steady pace today.".to_string(),
-        ("calm", "evening") => "Good evening. You've done well today — remember to unwind a little.".to_string(),
-        ("calm", "night") => "It's getting late. Don't forget to rest your eyes when you're ready.".to_string(),
-        ("calm", "focus_done") => "Your focus session is complete. Take a quiet breath and stretch.".to_string(),
-        ("calm", "alarm") => "Gentle reminder — it's time for your alarm.".to_string(),
-        ("calm", "headpat") => {
-            let lines = ["Mm... thank you.", "That's really soothing.", "Hehe, so warm..."];
-            lines[seed % lines.len()].to_string()
-        }
-
-        ("playful", "morning") => "Rise and shine! Don't tell me you almost overslept~".to_string(),
-        ("playful", "afternoon") => "Afternoon already! Ready to cause a little productive chaos?".to_string(),
-        ("playful", "evening") => "Evening! What are we gaming or coding tonight?".to_string(),
-        ("playful", "night") => "Still awake at this hour? Okay night owl, I'll stay up with you!".to_string(),
-        ("playful", "focus_done") => "Ding ding! Focus session crushed — go grab a treat!".to_string(),
-        ("playful", "alarm") => "Hey hey! Alarm's ringing! No ignoring me!".to_string(),
-        ("playful", "headpat") => {
-            let lines = [
-                "H-hey, you're messing up my hair... okay, maybe a little more.",
-                "Ehehe, you really love petting me, huh?",
-                "Kyaa, headpats accepted!",
-            ];
-            lines[seed % lines.len()].to_string()
-        }
-
-        ("focused", "morning") => "Good morning. Ready to knock out today's top priorities?".to_string(),
-        ("focused", "afternoon") => "Afternoon check-in. Stay sharp — want to run a 25-minute focus sprint?".to_string(),
-        ("focused", "evening") => "Good evening. Great work today — let's wrap up cleanly.".to_string(),
-        ("focused", "night") => "Late-night session active. Pace yourself and hydrate.".to_string(),
-        ("focused", "focus_done") => "Focus sprint complete! Great discipline — take a 5-minute break.".to_string(),
-        ("focused", "alarm") => "Scheduled alarm triggered. Time to transition to your next task.".to_string(),
-        ("focused", "headpat") => {
-            let lines = ["Appreciate the morale boost!", "Thanks — back to crushing goals!", "Hehe, nice quick break."];
-            lines[seed % lines.len()].to_string()
-        }
-
-        // Default: "cheerful" (and fallback for "custom" when a field is left blank)
-        (_, "morning") => "Good morning! Hope you have a bright, awesome day today!".to_string(),
-        (_, "afternoon") => "Good afternoon! How's your day going so far?".to_string(),
-        (_, "evening") => "Good evening! Time to relax or finish up something fun?".to_string(),
-        (_, "night") => "Late night vibes! Remember to take care of yourself and get some rest soon!".to_string(),
-        (_, "focus_done") => "Yay, you finished your focus session! Time for a quick stretch!".to_string(),
-        (_, "alarm") => "Wake up, wake up! Your alarm is going off!".to_string(),
-        (_, "headpat") => {
-            let lines = [
-                "Hehe, that feels nice!",
-                "Ehehe, headpats!",
-                "Thank you, that makes me so happy!",
-            ];
-            lines[seed % lines.len()].to_string()
-        }
-        _ => "Hi there! I'm right here whenever you need me!".to_string(),
-    }
-}
-
-fn current_day_slot(hour: u32) -> &'static str {
-    match hour {
-        5..=11 => "morning",
-        12..=16 => "afternoon",
-        17..=21 => "evening",
-        _ => "night",
-    }
-}
-
 #[tauri::command]
 fn mood_get_state(state: State<'_, AppState>) -> serde_json::Value {
     let today = Local::now().format("%Y-%m-%d").to_string();
@@ -2591,9 +2243,155 @@ fn mood_get_state(state: State<'_, AppState>) -> serde_json::Value {
         "headpatsToday": ms.headpats_today,
         "focusMinutesToday": ms.focus_minutes_today,
         "chatsToday": ms.chats_today,
+        "tasksDoneToday": ms.tasks_done_today,
         "moodScore": ms.mood_score,
         "moodLabel": label,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Custom Alarm Sound, Local To-Do Checklist & Settings Backup / Restore
+// ---------------------------------------------------------------------------
+#[tauri::command]
+fn alarm_save_custom_sound(
+    state: State<'_, AppState>,
+    data_url: String,
+    file_name: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let path = custom_alarm_sound_path(&state.store);
+    let meta_path = path.with_file_name("custom_alarm_audio_name.txt");
+    let trimmed = data_url.trim();
+    if trimmed.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&meta_path);
+        return Ok(serde_json::json!({ "ok": true, "fileName": "" }));
+    }
+    if !trimmed.starts_with("data:audio/") {
+        return Err("Custom alarm ringtone must be an audio file (MP3, WAV, OGG).".to_string());
+    }
+    if trimmed.len() > 11 * 1024 * 1024 {
+        return Err("Custom alarm audio exceeds 8 MB limit.".to_string());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, trimmed).map_err(|e| e.to_string())?;
+    let name = file_name
+        .unwrap_or_else(|| "custom_alarm".to_string())
+        .trim()
+        .chars()
+        .take(100)
+        .collect::<String>();
+    let _ = std::fs::write(&meta_path, &name);
+    Ok(serde_json::json!({ "ok": true, "fileName": name }))
+}
+
+#[tauri::command]
+fn alarm_load_custom_sound(state: State<'_, AppState>) -> serde_json::Value {
+    let path = custom_alarm_sound_path(&state.store);
+    let meta_path = path.with_file_name("custom_alarm_audio_name.txt");
+    let data_url = std::fs::read_to_string(&path).unwrap_or_default();
+    let file_name = std::fs::read_to_string(&meta_path).unwrap_or_default();
+    serde_json::json!({ "dataUrl": data_url, "fileName": file_name })
+}
+
+#[tauri::command]
+fn todo_list(state: State<'_, AppState>) -> Vec<TodoItem> {
+    load_todos(&state.store)
+}
+
+#[tauri::command]
+fn todo_add(state: State<'_, AppState>, text: String) -> Result<Vec<TodoItem>, String> {
+    let clean: String = text.trim().chars().take(180).collect();
+    if clean.is_empty() {
+        return Err("Task text cannot be empty.".to_string());
+    }
+    let mut items = load_todos(&state.store);
+    items.push(TodoItem {
+        id: format!("td_{}", Local::now().timestamp_millis()),
+        text: clean,
+        done: false,
+        created_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+    });
+    save_todos(&state.store, &items)?;
+    Ok(items)
+}
+
+#[tauri::command]
+fn todo_toggle(state: State<'_, AppState>, id: String) -> Result<Vec<TodoItem>, String> {
+    let mut items = load_todos(&state.store);
+    let mut newly_done = false;
+    for item in &mut items {
+        if item.id == id {
+            item.done = !item.done;
+            newly_done = item.done;
+            break;
+        }
+    }
+    save_todos(&state.store, &items)?;
+    if newly_done {
+        let mut ms = state.mood_state.lock().unwrap();
+        ms.tasks_done_today = ms.tasks_done_today.saturating_add(1);
+        ms.mood_score = (ms.mood_score + 3).min(100);
+        save_mood_state(&state.store, &ms);
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+fn todo_delete(state: State<'_, AppState>, id: String) -> Result<Vec<TodoItem>, String> {
+    let mut items = load_todos(&state.store);
+    items.retain(|i| i.id != id);
+    save_todos(&state.store, &items)?;
+    Ok(items)
+}
+
+#[tauri::command]
+fn todo_clear_done(state: State<'_, AppState>) -> Result<Vec<TodoItem>, String> {
+    let mut items = load_todos(&state.store);
+    items.retain(|i| !i.done);
+    save_todos(&state.store, &items)?;
+    Ok(items)
+}
+
+#[tauri::command]
+fn settings_export_backup(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state.settings.lock().unwrap().clone();
+    let todos = load_todos(&state.store);
+    let bundle = serde_json::json!({
+        "format": "open-anime-assistant-desktop-backup",
+        "version": 1,
+        "exportedAt": Local::now().to_rfc3339(),
+        "settings": cfg,
+        "todos": todos,
+    });
+    serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn settings_import_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    json_str: String,
+) -> Result<DesktopSettings, String> {
+    if json_str.len() > 2 * 1024 * 1024 {
+        return Err("Backup JSON exceeds 2 MB limit.".to_string());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&json_str).map_err(|e| format!("Invalid backup JSON: {e}"))?;
+    let raw_settings = val.get("settings").cloned().unwrap_or(val.clone());
+    let parsed: DesktopSettings = serde_json::from_value(raw_settings)
+        .map_err(|e| format!("Invalid desktop settings structure: {e}"))?;
+    let saved = state.store.save(&parsed).map_err(|e| e.to_string())?;
+    *state.settings.lock().unwrap() = saved.clone();
+    if let Some(raw_todos) = val.get("todos") {
+        if let Ok(todos) = serde_json::from_value::<Vec<TodoItem>>(raw_todos.clone()) {
+            let _ = save_todos(&state.store, &todos);
+        }
+    }
+    sync_autostart_and_shortcuts(&app, &saved);
+    let _ = app.emit("desktop:settings-updated", &saved);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -2745,145 +2543,6 @@ async fn submit_region_translate(
     }
 
     Ok(payload)
-}
-
-// ---------------------------------------------------------------------------
-// Phase 5: In-App Update Checker & External URL Opener
-// ---------------------------------------------------------------------------
-const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/kiramayatu/Open-anime-assistant/releases";
-
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("desktop-v")
-        .trim_start_matches('v');
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
-}
-
-fn is_newer_semver(current: &str, candidate: &str) -> bool {
-    match (parse_semver_tuple(current), parse_semver_tuple(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
-        _ => false,
-    }
-}
-
-#[tauri::command]
-fn get_app_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
-}
-
-#[tauri::command]
-async fn check_for_updates() -> Result<serde_json::Value, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("open-anime-assistant-desktop/{current}"))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let resp = client
-        .get(GITHUB_RELEASES_API)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", resp.status()));
-    }
-
-    let releases: Vec<serde_json::Value> = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid GitHub releases response: {e}"))?;
-
-    // Prefer latest non-draft, non-prerelease `desktop-v*` tag; fallback to any non-draft release
-    let chosen = releases
-        .iter()
-        .find(|r| {
-            !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
-                && !r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
-                && r.get("tag_name")
-                    .and_then(|v| v.as_str())
-                    .map(|t| t.starts_with("desktop-v"))
-                    .unwrap_or(false)
-        })
-        .or_else(|| {
-            releases.iter().find(|r| {
-                !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
-                    && !r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
-            })
-        });
-
-    let Some(rel) = chosen else {
-        return Ok(serde_json::json!({
-            "currentVersion": current,
-            "latestVersion": current,
-            "updateAvailable": false,
-            "releaseName": "",
-            "releaseUrl": "",
-        }));
-    };
-
-    let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
-    let latest_clean = tag
-        .trim_start_matches("desktop-v")
-        .trim_start_matches('v')
-        .to_string();
-    let release_name = rel
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(tag)
-        .to_string();
-    let raw_url = rel
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let release_url = if raw_url.starts_with("https://github.com/kiramayatu/Open-anime-assistant/") {
-        raw_url.to_string()
-    } else {
-        String::new()
-    };
-    let update_available = is_newer_semver(&current, tag);
-
-    Ok(serde_json::json!({
-        "currentVersion": current,
-        "latestVersion": latest_clean,
-        "updateAvailable": update_available,
-        "releaseName": release_name,
-        "releaseUrl": release_url,
-    }))
-}
-
-#[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    let parsed = url::Url::parse(url.trim())
-        .map_err(|_| "Invalid URL".to_string())?;
-    if parsed.scheme() != "https" {
-        return Err("Only https URLs are allowed.".to_string());
-    }
-    let clean = parsed.to_string();
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&clean).spawn();
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", &clean])
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&clean).spawn();
-    }
-    Ok(())
 }
 
 fn spawn_background_scheduler(app: AppHandle) {
@@ -3284,6 +2943,7 @@ fn spawn_background_scheduler(app: AppHandle) {
                             "label": alm.label,
                             "timeStr": format!("{:02}:{:02}", alm.hour, alm.minute),
                             "playChime": alm.play_chime,
+                            "chimeStyle": alm.chime_style,
                             "speakWakeup": alm.speak_wakeup,
                             "spokenText": spoken,
                         }),
@@ -3505,6 +3165,15 @@ fn main() {
             alarm_upsert,
             alarm_delete,
             alarm_snooze,
+            alarm_save_custom_sound,
+            alarm_load_custom_sound,
+            todo_list,
+            todo_add,
+            todo_toggle,
+            todo_delete,
+            todo_clear_done,
+            settings_export_backup,
+            settings_import_backup,
             ask_clipboard_now,
             mood_get_state,
             mood_record_event,
@@ -3529,6 +3198,8 @@ fn main() {
             pet_list_sprite_packs,
             pet_apply_sprite_pack,
             pet_import_sprite_pack,
+            pet_delete_sprite_pack,
+            pet_export_sprite_pack_zip,
             pet_set_sprite_pack_persona,
             backend_list_character_configs,
             os_idle_seconds,
@@ -3563,45 +3234,4 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Open Anime Assistant desktop app");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sanitizes_and_humanizes_sprite_pack_names() {
-        assert_eq!(sanitize_pack_id("../Isekaijoucho Sunflower!"), "isekaijoucho_sunflower");
-        assert_eq!(sanitize_pack_id("   "), "custom_pack");
-        assert_eq!(humanize_pack_name("isekaijoucho_sunflower"), "Isekaijoucho Sunflower");
-    }
-
-    #[test]
-    fn compares_desktop_release_semver_tags() {
-        assert_eq!(parse_semver_tuple("desktop-v0.2.1"), Some((0, 2, 1)));
-        assert_eq!(parse_semver_tuple("v1.0.0-beta.1"), Some((1, 0, 0)));
-        assert!(is_newer_semver("0.1.0", "desktop-v0.2.0"));
-        assert!(!is_newer_semver("0.2.0", "desktop-v0.2.0"));
-        assert!(!is_newer_semver("0.2.1", "desktop-v0.2.0"));
-    }
-
-    #[test]
-    fn resolves_custom_mood_overrides_before_presets() {
-        let mut cfg = MoodSettings::default();
-        cfg.preset = "playful".to_string();
-        assert!(resolve_mood_line(&cfg, "morning", 0).contains("Rise and shine"));
-        cfg.custom_morning = "Ohayo Kira!".to_string();
-        assert_eq!(resolve_mood_line(&cfg, "morning", 0), "Ohayo Kira!");
-        cfg.custom_headpat_lines = vec!["Custom pat A".to_string(), "Custom pat B".to_string()];
-        assert_eq!(resolve_mood_line(&cfg, "headpat", 1), "Custom pat B");
-    }
-
-    #[test]
-    fn alarm_repeat_schedule_matches_weekdays_and_weekends() {
-        assert!(alarm_matches_weekday("daily", Weekday::Sat));
-        assert!(alarm_matches_weekday("weekdays", Weekday::Mon));
-        assert!(!alarm_matches_weekday("weekdays", Weekday::Sun));
-        assert!(alarm_matches_weekday("weekends", Weekday::Sat));
-        assert!(!alarm_matches_weekday("weekends", Weekday::Wed));
-    }
 }

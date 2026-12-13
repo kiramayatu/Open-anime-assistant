@@ -155,7 +155,7 @@
             <div class="mood-stat"><span class="hint">Mood</span><strong id="mood-stat-label">Happy 😊</strong></div>
             <div class="mood-stat"><span class="hint">Score</span><strong id="mood-stat-score">72 / 100</strong></div>
             <div class="mood-stat"><span class="hint">Headpats Today</span><strong id="mood-stat-pats">0</strong></div>
-            <div class="mood-stat"><span class="hint">Focus Mins</span><strong id="mood-stat-focus">0m</strong></div>
+            <div class="mood-stat"><span class="hint">Focus / Tasks</span><strong id="mood-stat-focus">0m · 0✓</strong></div>
           </div>
           <label class="row">
             <input id="moodEnabled" type="checkbox" />
@@ -229,11 +229,31 @@
             </select>
             <button id="btn-alarm-add" class="primary-btn" type="button">+ Add Alarm</button>
           </div>
-          <div class="actions-inline" style="margin:6px 0 12px;">
-            <label class="row" style="margin:0;"><input id="alarmChimeInput" type="checkbox" checked /> Play gentle chime</label>
-            <label class="row" style="margin:0;"><input id="alarmVoiceInput" type="checkbox" checked /> Speak wake-up line</label>
+          <div class="actions-inline" style="margin:6px 0 12px;flex-wrap:wrap;">
+            <label class="row" style="margin:0;"><input id="alarmChimeInput" type="checkbox" checked /> Play chime</label>
+            <select id="alarmChimeStyleInput" style="max-width:170px;">
+              <option value="music_box">Music Box</option>
+              <option value="morning_bell">Morning Bell</option>
+              <option value="soft_chime">Soft Chime</option>
+              <option value="retro_8bit">Retro 8-bit</option>
+              <option value="custom">Custom Audio File</option>
+            </select>
+            <button id="btn-alarm-preview" class="secondary-btn" type="button">🔊 Preview</button>
+            <input id="customAlarmAudioInput" type="file" accept="audio/*" style="display:none" />
+            <button id="btn-alarm-upload" class="secondary-btn" type="button">Upload Ringtone…</button>
+            <label class="row" style="margin:0;"><input id="alarmVoiceInput" type="checkbox" checked /> Speak wake-up</label>
           </div>
+          <div id="custom-alarm-status" class="status-text" style="margin-bottom:8px;"></div>
           <div id="alarm-list" class="alarm-list"></div>
+
+          <h3 style="margin:20px 0 8px;font-size:14px;">Quick To-Do &amp; Study Checklist</h3>
+          <p class="hint" style="margin-top:0;">Checking off a task boosts your companion's daily Mood Score (+3). Also works via <code>/todo add</code> in Bubble Chat.</p>
+          <div class="actions-inline" style="margin-bottom:10px;">
+            <input id="todoNewInput" type="text" placeholder="Add a quick task…" style="flex:1;" />
+            <button id="btn-todo-add" class="primary-btn" type="button">+ Add</button>
+            <button id="btn-todo-clear" class="secondary-btn" type="button">Clear Done</button>
+          </div>
+          <div id="todo-list" class="alarm-list"></div>
         </section>
 
         <section class="panel" id="tab-bubble">
@@ -391,6 +411,46 @@
             <input id="launchAtLogin" type="checkbox" />
             Launch Open Anime Assistant Desktop at login
           </label>
+
+          <div class="update-card">
+            <strong>Hands-Free Voice &amp; Custom Wake Words</strong>
+            <p class="hint" style="margin:4px 0 8px;">
+              Let your companion listen hands-free via microphone. Enter your own trigger word(s) below (comma-separated, e.g. <code>hey hana, joucho, assistant</code>), or leave blank to respond to all speech.
+            </p>
+            <label class="row">
+              <input id="voiceHandsFreeEnabled" type="checkbox" />
+              Enable Hands-Free Voice Mode (pauses automatically while companion speaks)
+            </label>
+            <label>
+              Custom Wake / Trigger Words (comma-separated, optional)
+              <input id="voiceWakeWords" type="text" placeholder="e.g. hey hana, joucho, assistant (leave blank for any speech)" />
+            </label>
+            <div class="actions-inline" style="gap:14px;">
+              <label style="flex:1;">
+                Mic Sensitivity Threshold (<span id="vadThreshVal">0.025</span>)
+                <input id="voiceVadThreshold" type="range" min="0.005" max="0.12" step="0.005" />
+              </label>
+              <label style="width:180px;">
+                Silence Pause (ms)
+                <input id="voiceSilenceMs" type="number" min="400" max="4000" step="100" />
+              </label>
+            </div>
+          </div>
+
+          <div class="update-card">
+            <div class="update-header">
+              <div>
+                <strong>Backup &amp; Restore Desktop Settings</strong>
+                <div class="hint">Exports settings, alarms, custom mood lines, persona links &amp; To-Do list (excludes API key).</div>
+              </div>
+              <div class="actions-inline">
+                <button id="btn-export-backup" class="secondary-btn" type="button">Export Backup .json</button>
+                <input id="import-backup-input" type="file" accept="application/json,.json" style="display:none" />
+                <button id="btn-import-backup" class="secondary-btn" type="button">Import Backup…</button>
+              </div>
+            </div>
+            <div id="backup-status" class="status-text"></div>
+          </div>
 
           <div class="update-card" id="update-card">
             <div class="update-header">

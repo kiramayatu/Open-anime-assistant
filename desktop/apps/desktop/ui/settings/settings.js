@@ -109,6 +109,16 @@ function populate(cfg, apiKey) {
 
   cachedAlarms = Array.isArray(cfg.alarms) ? cfg.alarms : [];
   cachedFirstRunCompleted = Boolean(cfg.firstRunCompleted);
+
+  const voice = cfg.voice || {};
+  if ($("voiceHandsFreeEnabled")) $("voiceHandsFreeEnabled").checked = Boolean(voice.handsFreeEnabled);
+  if ($("voiceWakeWords")) {
+    $("voiceWakeWords").value = Array.isArray(voice.wakeWords) ? voice.wakeWords.join(", ") : "";
+  }
+  const vt = Number(voice.vadThreshold ?? 0.025);
+  if ($("voiceVadThreshold")) $("voiceVadThreshold").value = String(vt);
+  if ($("vadThreshVal")) $("vadThreshVal").textContent = vt.toFixed(3);
+  if ($("voiceSilenceMs")) $("voiceSilenceMs").value = String(voice.silenceMs ?? 1200);
 }
 
 let cachedAlarms = [];
@@ -191,6 +201,15 @@ function collect() {
       customHeadpatLines: headpatLines,
       customFocusDoneLine: ($("moodCustomFocusDone")?.value || "").trim(),
       customAlarmLine: ($("moodCustomAlarm")?.value || "").trim(),
+    },
+    voice: {
+      handsFreeEnabled: $("voiceHandsFreeEnabled") ? $("voiceHandsFreeEnabled").checked : false,
+      wakeWords: ($("voiceWakeWords")?.value || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+      vadThreshold: Number($("voiceVadThreshold")?.value) || 0.025,
+      silenceMs: Math.max(400, Math.min(4000, Number($("voiceSilenceMs")?.value) || 1200)),
     },
     alarms: cachedAlarms,
     firstRunCompleted: cachedFirstRunCompleted,
@@ -498,7 +517,61 @@ function renderSpritePacks(packs) {
       }
     });
 
-    info.append(name, meta, personaSelect, btn);
+    const btnRow = document.createElement("div");
+    btnRow.style.cssText = "display:flex;gap:5px;flex-wrap:wrap;";
+    btnRow.appendChild(btn);
+
+    const zipBtn = document.createElement("button");
+    zipBtn.type = "button";
+    zipBtn.className = "sprite-btn";
+    zipBtn.title = "Export sprite pack as a shareable .zip";
+    zipBtn.textContent = "📦 ZIP";
+    zipBtn.addEventListener("click", async () => {
+      if (!invoke) return;
+      zipBtn.disabled = true;
+      try {
+        const res = await invoke("pet_export_sprite_pack_zip", { packId: pack.id });
+        const bin = atob(res.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: "application/zip" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = res.fileName || `${pack.id}.zip`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        if (statusEl) statusEl.textContent = `Exported ${a.download} (${Math.round((res.byteLen || 0) / 1024)} KB).`;
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Export failed: ${err}`;
+      } finally {
+        zipBtn.disabled = false;
+      }
+    });
+    btnRow.appendChild(zipBtn);
+
+    if (pack.source === "imported") {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "sprite-btn";
+      delBtn.title = "Delete imported sprite pack";
+      delBtn.textContent = "🗑";
+      delBtn.addEventListener("click", async () => {
+        if (!invoke) return;
+        try {
+          await invoke("pet_delete_sprite_pack", { packId: pack.id });
+          const freshPacks = await invoke("pet_list_sprite_packs");
+          cachedSpritePacks = Array.isArray(freshPacks) ? freshPacks : [];
+          renderSpritePacks(cachedSpritePacks);
+          if (statusEl) statusEl.textContent = `Deleted custom pack "${pack.displayName}".`;
+        } catch (err) {
+          if (statusEl) statusEl.textContent = `Delete failed: ${err}`;
+        }
+      });
+      btnRow.appendChild(delBtn);
+    }
+
+    info.append(name, meta, personaSelect, btnRow);
     card.append(thumb, info);
     grid.appendChild(card);
   }
@@ -673,8 +746,194 @@ function renderMoodStats(ms) {
   if ($("mood-stat-label")) $("mood-stat-label").textContent = ms.moodLabel || "Happy 😊";
   if ($("mood-stat-score")) $("mood-stat-score").textContent = `${ms.moodScore ?? 72} / 100`;
   if ($("mood-stat-pats")) $("mood-stat-pats").textContent = String(ms.headpatsToday ?? 0);
-  if ($("mood-stat-focus")) $("mood-stat-focus").textContent = `${ms.focusMinutesToday ?? 0}m`;
+  if ($("mood-stat-focus")) $("mood-stat-focus").textContent = `${ms.focusMinutesToday ?? 0}m · ${ms.tasksDoneToday ?? 0}✓`;
 }
+
+$("voiceVadThreshold")?.addEventListener("input", () => {
+  if ($("vadThreshVal")) $("vadThreshVal").textContent = Number($("voiceVadThreshold").value).toFixed(3);
+});
+
+async function previewAlarmChime(style) {
+  if (style === "custom" && invoke) {
+    try {
+      const loaded = await invoke("alarm_load_custom_sound");
+      if (loaded?.dataUrl) {
+        const audio = new Audio(loaded.dataUrl);
+        audio.volume = 0.85;
+        await audio.play();
+        setTimeout(() => audio.pause(), 5000);
+        return;
+      }
+    } catch (_) {}
+  }
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const presets = {
+      music_box: { type: "sine", notes: [523.25, 659.25, 783.99, 1046.5], step: 0.16, dur: 0.42 },
+      morning_bell: { type: "triangle", notes: [659.25, 880.0, 1174.66, 880.0, 1318.5], step: 0.14, dur: 0.36 },
+      soft_chime: { type: "sine", notes: [440.0, 554.37, 659.25], step: 0.24, dur: 0.65 },
+      retro_8bit: { type: "square", notes: [523.25, 659.25, 783.99, 659.25, 1046.5], step: 0.10, dur: 0.14 },
+    };
+    const p = presets[style] || presets.music_box;
+    let t = ctx.currentTime + 0.04;
+    for (const freq of p.notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = p.type;
+      osc.frequency.setValueAtTime(freq, t);
+      const peak = p.type === "square" ? 0.06 : 0.14;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(peak, t + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + p.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + p.dur + 0.04);
+      t += p.step;
+    }
+    setTimeout(() => ctx.close().catch(() => {}), 2200);
+  } catch (_) {}
+}
+
+$("btn-alarm-preview")?.addEventListener("click", () => {
+  previewAlarmChime($("alarmChimeStyleInput")?.value || "music_box");
+});
+
+$("btn-alarm-upload")?.addEventListener("click", () => {
+  $("customAlarmAudioInput")?.click();
+});
+
+$("customAlarmAudioInput")?.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file || !invoke) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const res = await invoke("alarm_save_custom_sound", {
+        dataUrl: String(reader.result || ""),
+        fileName: file.name,
+      });
+      if ($("alarmChimeStyleInput")) $("alarmChimeStyleInput").value = "custom";
+      if ($("custom-alarm-status")) $("custom-alarm-status").textContent = `Custom ringtone saved: ${res.fileName} ✓`;
+    } catch (err) {
+      if ($("custom-alarm-status")) $("custom-alarm-status").textContent = `Upload failed: ${err}`;
+    }
+  };
+  reader.readAsDataURL(file);
+});
+
+function renderTodos(items) {
+  const listEl = $("todo-list");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (!Array.isArray(items) || items.length === 0) {
+    listEl.innerHTML = '<div class="hint">No tasks yet. Add one above or use <code>/todo add</code> in Bubble Chat.</div>';
+    return;
+  }
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "alarm-item";
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = Boolean(item.done);
+    cb.addEventListener("change", async () => {
+      const updated = await invoke?.("todo_toggle", { id: item.id }).catch(() => null);
+      if (updated) renderTodos(updated);
+      const ms = await invoke?.("mood_get_state").catch(() => null);
+      if (ms) renderMoodStats(ms);
+    });
+
+    const txt = document.createElement("div");
+    txt.className = "alarm-meta";
+    txt.textContent = item.text;
+    if (item.done) {
+      txt.style.textDecoration = "line-through";
+      txt.style.opacity = "0.55";
+    }
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "sprite-btn";
+    del.textContent = "✕";
+    del.addEventListener("click", async () => {
+      const updated = await invoke?.("todo_delete", { id: item.id }).catch(() => null);
+      if (updated) renderTodos(updated);
+    });
+
+    row.append(cb, txt, del);
+    listEl.appendChild(row);
+  }
+}
+
+$("btn-todo-add")?.addEventListener("click", async () => {
+  const inp = $("todoNewInput");
+  const text = (inp?.value || "").trim();
+  if (!text || !invoke) return;
+  const updated = await invoke("todo_add", { text }).catch(() => null);
+  if (updated) {
+    renderTodos(updated);
+    inp.value = "";
+  }
+});
+
+$("todoNewInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    $("btn-todo-add")?.click();
+  }
+});
+
+$("btn-todo-clear")?.addEventListener("click", async () => {
+  if (!invoke) return;
+  const updated = await invoke("todo_clear_done").catch(() => null);
+  if (updated) renderTodos(updated);
+});
+
+$("btn-export-backup")?.addEventListener("click", async () => {
+  if (!invoke) return;
+  try {
+    const jsonStr = await invoke("settings_export_backup");
+    const blob = new Blob([jsonStr], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `open-anime-assistant-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    if ($("backup-status")) $("backup-status").textContent = "Backup exported (API key excluded) ✓";
+  } catch (err) {
+    if ($("backup-status")) $("backup-status").textContent = `Export failed: ${err}`;
+  }
+});
+
+$("btn-import-backup")?.addEventListener("click", () => {
+  $("import-backup-input")?.click();
+});
+
+$("import-backup-input")?.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file || !invoke) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const saved = await invoke("settings_import_backup", { jsonStr: String(reader.result || "") });
+      const key = await invoke("api_key_get").catch(() => "");
+      const todos = await invoke("todo_list").catch(() => []);
+      populate(saved, key);
+      renderAlarms(saved.alarms || []);
+      renderTodos(todos);
+      if ($("backup-status")) $("backup-status").textContent = "Settings & To-Do backup restored ✓";
+    } catch (err) {
+      if ($("backup-status")) $("backup-status").textContent = `Import failed: ${err}`;
+    }
+  };
+  reader.readAsText(file);
+});
 
 function renderAlarms(alarms) {
   cachedAlarms = Array.isArray(alarms) ? alarms : [];
@@ -747,6 +1006,7 @@ $("btn-alarm-add")?.addEventListener("click", async () => {
   const label = ($("alarmLabelInput")?.value || "").trim() || "Alarm";
   const repeat = $("alarmRepeatInput")?.value || "daily";
   const playChime = $("alarmChimeInput") ? $("alarmChimeInput").checked : true;
+  const chimeStyle = $("alarmChimeStyleInput")?.value || "music_box";
   const speakWakeup = $("alarmVoiceInput") ? $("alarmVoiceInput").checked : true;
   try {
     const updated = await invoke("alarm_upsert", {
@@ -758,6 +1018,7 @@ $("btn-alarm-add")?.addEventListener("click", async () => {
         repeat,
         enabled: true,
         playChime,
+        chimeStyle,
         speakWakeup,
         lastFiredDate: null,
       },
@@ -876,7 +1137,7 @@ $("btn-wiz-test")?.addEventListener("click", async () => {
 
 async function init() {
   if (!invoke) return;
-  const [cfg, key, st, inv, packs, mons, cacheSnap, charRes, moodSt] = await Promise.all([
+  const [cfg, key, st, inv, packs, mons, cacheSnap, charRes, moodSt, todos, customAudio] = await Promise.all([
     invoke("settings_get"),
     invoke("api_key_get"),
     invoke("stealth_status"),
@@ -886,6 +1147,8 @@ async function init() {
     invoke("screen_cache_get").catch(() => null),
     invoke("backend_list_character_configs").catch(() => null),
     invoke("mood_get_state").catch(() => null),
+    invoke("todo_list").catch(() => []),
+    invoke("alarm_load_custom_sound").catch(() => null),
   ]);
   backendCharacterConfigs = Array.isArray(charRes?.configs) ? charRes.configs : [];
   cachedSpritePacks = Array.isArray(packs) ? packs : [];
@@ -906,6 +1169,10 @@ async function init() {
   renderScreenCacheStatus(cacheSnap);
   renderMoodStats(moodSt);
   renderAlarms(cfg.alarms || []);
+  renderTodos(todos);
+  if (customAudio?.fileName && $("custom-alarm-status")) {
+    $("custom-alarm-status").textContent = `Custom ringtone loaded: ${customAudio.fileName}`;
+  }
   const verLine = $("update-version-line");
   if (verLine) {
     invoke("get_app_version")

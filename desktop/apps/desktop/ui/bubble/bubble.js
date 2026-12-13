@@ -489,10 +489,56 @@ function handleSlashCommand(raw) {
     invoke?.("ask_clipboard_now").catch((err) => appendMessage("system", `Clipboard error: ${err}`));
     return true;
   }
+  if (cmd === "/todo") {
+    const sub = arg.trim();
+    if (!sub || sub.toLowerCase() === "list") {
+      invoke?.("todo_list")
+        .then((items) => {
+          if (!Array.isArray(items) || items.length === 0) {
+            appendMessage("system", "📝 Your To-Do list is empty! Add one with `/todo add <task>`.");
+            return;
+          }
+          const lines = items.map((t, idx) => `${idx + 1}. ${t.done ? "[✓]" : "[ ]"} ${t.text}`);
+          appendMessage("system", `📝 To-Do List:\n${lines.join("\n")}`);
+        })
+        .catch(() => {});
+      return true;
+    }
+    if (sub.toLowerCase().startsWith("add ")) {
+      const taskText = sub.slice(4).trim();
+      invoke?.("todo_add", { text: taskText })
+        .then(() => appendMessage("system", `📝 Added task: "${taskText}"`))
+        .catch((err) => appendMessage("system", `To-Do error: ${err}`));
+      return true;
+    }
+    if (sub.toLowerCase().startsWith("done ")) {
+      const idx = parseInt(sub.slice(5).trim(), 10);
+      invoke?.("todo_list")
+        .then(async (items) => {
+          const target = Array.isArray(items) ? items[idx - 1] : null;
+          if (!target) {
+            appendMessage("system", `No task #${idx}. Use /todo list to see task numbers.`);
+            return;
+          }
+          await invoke("todo_toggle", { id: target.id });
+          appendMessage("system", `✅ Marked #${idx} ("${target.text}") done! (+3 Mood)`);
+        })
+        .catch(() => {});
+      return true;
+    }
+    if (sub.toLowerCase() === "clear") {
+      invoke?.("todo_clear_done")
+        .then(() => appendMessage("system", "🧹 Cleared completed tasks."))
+        .catch(() => {});
+      return true;
+    }
+    appendMessage("system", "Usage: /todo list | /todo add <task> | /todo done <number> | /todo clear");
+    return true;
+  }
   if (cmd === "/help") {
     appendMessage(
       "system",
-      "Commands: /screen [q], /clip, /focus [mins|stop], /remind 15m <msg>, /alarm HH:MM [label], /stealth [mins|off], /avatar [chibi|live2d|full], /studio, /settings, /walk, /clear"
+      "Commands: /screen [q], /clip, /focus [mins|stop], /remind 15m <msg>, /alarm HH:MM [label], /todo [add|list|done|clear], /stealth [mins|off], /avatar [chibi|live2d|full], /studio, /settings, /walk, /clear"
     );
     return true;
   }
@@ -792,13 +838,17 @@ async function init() {
     try {
       const boot = await invoke("desktop_bootstrap");
       applySettings(boot.settings);
+      syncHandsFreeFromSettings(boot.settings);
       updateStealthBadge(boot.stealth);
       if (boot.apiKey) state.apiKey = boot.apiKey;
       if (boot.wsUrl) state.wsUrl = boot.wsUrl;
     } catch (_) {}
   }
   if (listen) {
-    listen("desktop:settings-updated", (ev) => applySettings(ev.payload));
+    listen("desktop:settings-updated", (ev) => {
+      applySettings(ev.payload);
+      syncHandsFreeFromSettings(ev.payload);
+    });
     listen("desktop:stealth-updated", (ev) => updateStealthBadge(ev.payload));
     listen("desktop:trigger-screen-capture", () => triggerScreenCapture(null));
     listen("desktop:screen-captured", (ev) => sendScreenPayloadToWs(ev.payload));
@@ -809,33 +859,234 @@ async function init() {
       const lang = ev.payload?.targetLang || "English";
       appendMessage("system", `🌐 Translating selected screen region to ${lang}…`);
     });
-function playGentleChime(repeatCount = 2) {
+async function playChimeStyle(style = "music_box", repeatCount = 2) {
+  if (style === "custom" && invoke) {
+    try {
+      const loaded = await invoke("alarm_load_custom_sound");
+      if (loaded?.dataUrl) {
+        const audio = new Audio(loaded.dataUrl);
+        audio.volume = 0.85;
+        await audio.play();
+        return;
+      }
+    } catch (_) {}
+  }
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
-    // Pleasant anime bell arpeggio: C5 -> E5 -> G5 -> C6
-    const notes = [523.25, 659.25, 783.99, 1046.5];
+    const presets = {
+      music_box: { type: "sine", notes: [523.25, 659.25, 783.99, 1046.5], step: 0.16, dur: 0.42 },
+      morning_bell: { type: "triangle", notes: [659.25, 880.0, 1174.66, 880.0, 1318.5], step: 0.14, dur: 0.36 },
+      soft_chime: { type: "sine", notes: [440.0, 554.37, 659.25], step: 0.24, dur: 0.65 },
+      retro_8bit: { type: "square", notes: [523.25, 659.25, 783.99, 659.25, 1046.5], step: 0.10, dur: 0.14 },
+    };
+    const p = presets[style] || presets.music_box;
     let t = ctx.currentTime + 0.04;
     for (let r = 0; r < repeatCount; r++) {
-      for (const freq of notes) {
+      for (const freq of p.notes) {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
-        osc.type = "sine";
+        osc.type = p.type;
         osc.frequency.setValueAtTime(freq, t);
+        const peak = p.type === "square" ? 0.06 : 0.14;
         gain.gain.setValueAtTime(0.0001, t);
-        gain.gain.exponentialRampToValueAtTime(0.14, t + 0.03);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.42);
+        gain.gain.exponentialRampToValueAtTime(peak, t + 0.025);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + p.dur);
         osc.connect(gain);
         gain.connect(ctx.destination);
         osc.start(t);
-        osc.stop(t + 0.45);
-        t += 0.16;
+        osc.stop(t + p.dur + 0.04);
+        t += p.step;
       }
-      t += 0.25;
+      t += 0.24;
     }
     setTimeout(() => ctx.close().catch(() => {}), Math.ceil((t - ctx.currentTime + 0.6) * 1000));
   } catch (_) {}
+}
+
+// ---------------------------------------------------------------------------
+// Hands-Free VAD + User-Configurable Wake-Word Mode
+// ---------------------------------------------------------------------------
+const hfState = {
+  running: false,
+  stream: null,
+  audioCtx: null,
+  processor: null,
+  source: null,
+  speaking: false,
+  lastSpeechTs: 0,
+  chunks: [],
+  busyAsr: false,
+};
+
+function encodeWav16k(floatSamples) {
+  const sampleRate = 16000;
+  const numSamples = floatSamples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, numSamples * 2, true);
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, floatSamples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+function matchUserWakeWord(transcript, wakeWords) {
+  const clean = String(transcript || "").trim();
+  if (!clean) return null;
+  if (!Array.isArray(wakeWords) || wakeWords.length === 0) return clean;
+  const lower = clean.toLowerCase();
+  for (const rawW of wakeWords) {
+    const w = String(rawW || "").trim().toLowerCase();
+    if (!w) continue;
+    const idx = lower.indexOf(w);
+    if (idx !== -1) {
+      // Strip wake-word prefix + leading punctuation/spaces
+      const after = clean.slice(idx + w.length).replace(/^[\s,.:;!?~、。！？]+/, "").trim();
+      return after || clean;
+    }
+  }
+  return null;
+}
+
+async function handleHandsFreeUtterance(samples) {
+  if (hfState.busyAsr || samples.length < 3200) return; // < 0.2s noise
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  const voiceCfg = state.settings?.voice || {};
+  const wakeWords = Array.isArray(voiceCfg.wakeWords)
+    ? voiceCfg.wakeWords.map((w) => String(w).trim()).filter(Boolean)
+    : [];
+
+  // No custom wake words set -> stream utterance directly to backend ASR->LLM pipeline
+  if (wakeWords.length === 0) {
+    const step = 4096;
+    for (let i = 0; i < samples.length; i += step) {
+      state.ws.send(JSON.stringify({ type: "mic-audio-data", audio: samples.slice(i, i + step) }));
+    }
+    state.ws.send(JSON.stringify({ type: "mic-audio-end" }));
+    return;
+  }
+
+  // Custom wake words configured -> transcribe via /asr first and filter by user's trigger words
+  hfState.busyAsr = true;
+  try {
+    const base = (state.settings?.connection?.serverUrl || "http://127.0.0.1:12393").replace(/\/+$/, "");
+    const form = new FormData();
+    form.append("file", encodeWav16k(samples), "utterance.wav");
+    const headers = {};
+    if (state.apiKey) headers["Authorization"] = `Bearer ${state.apiKey}`;
+    const resp = await fetch(`${base}/asr`, { method: "POST", headers, body: form });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const matched = matchUserWakeWord(data?.text || "", wakeWords);
+    if (matched) {
+      invoke?.("mood_record_event", { kind: "chat" }).catch(() => {});
+      appendMessage("user", `🎙 ${matched}`);
+      state.ws.send(JSON.stringify({ type: "text-input", text: matched }));
+    }
+  } catch (_) {
+  } finally {
+    hfState.busyAsr = false;
+  }
+}
+
+async function startHandsFreeVoice() {
+  if (hfState.running) return;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const audioCtx = new AudioCtx();
+    const source = audioCtx.createMediaStreamSource(stream);
+    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    processor.onaudioprocess = (ev) => {
+      if (!hfState.running || pttState.active) return;
+      // Pause VAD while companion is speaking to avoid self-triggering
+      if (typeof isHanaBusy === "function" && isHanaBusy()) {
+        hfState.speaking = false;
+        hfState.chunks = [];
+        return;
+      }
+      const input = ev.inputBuffer.getChannelData(0);
+      let sq = 0;
+      for (let i = 0; i < input.length; i++) sq += input[i] * input[i];
+      const rms = Math.sqrt(sq / input.length);
+      const voiceCfg = state.settings?.voice || {};
+      const thresh = Number(voiceCfg.vadThreshold) || 0.025;
+      const silenceMs = Number(voiceCfg.silenceMs) || 1200;
+      const now = Date.now();
+
+      if (rms >= thresh) {
+        if (!hfState.speaking) {
+          hfState.speaking = true;
+          hfState.chunks = [];
+        }
+        hfState.lastSpeechTs = now;
+        hfState.chunks.push(...downsampleTo16k(input, audioCtx.sampleRate));
+        if (hfState.chunks.length > 16000 * 18) {
+          const cap = hfState.chunks.splice(0);
+          hfState.speaking = false;
+          handleHandsFreeUtterance(cap);
+        }
+      } else if (hfState.speaking) {
+        hfState.chunks.push(...downsampleTo16k(input, audioCtx.sampleRate));
+        if (now - hfState.lastSpeechTs >= silenceMs) {
+          const utterance = hfState.chunks.splice(0);
+          hfState.speaking = false;
+          handleHandsFreeUtterance(utterance);
+        }
+      }
+    };
+    source.connect(processor);
+    processor.connect(audioCtx.destination);
+    hfState.running = true;
+    hfState.stream = stream;
+    hfState.audioCtx = audioCtx;
+    hfState.processor = processor;
+    hfState.source = source;
+  } catch (err) {
+    appendMessage("system", `Hands-Free Voice mic error: ${err}`);
+  }
+}
+
+function stopHandsFreeVoice() {
+  if (!hfState.running) return;
+  hfState.running = false;
+  hfState.speaking = false;
+  hfState.chunks = [];
+  try { hfState.processor?.disconnect(); } catch (_) {}
+  try { hfState.source?.disconnect(); } catch (_) {}
+  try { hfState.stream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  try { hfState.audioCtx?.close(); } catch (_) {}
+  hfState.processor = null;
+  hfState.source = null;
+  hfState.stream = null;
+  hfState.audioCtx = null;
+}
+
+function syncHandsFreeFromSettings(cfg) {
+  if (cfg?.voice?.handsFreeEnabled) startHandsFreeVoice();
+  else stopHandsFreeVoice();
 }
 
 function renderAlarmOrTimerCard(title, bodyText, labelForSnooze, allowSnooze) {
@@ -907,7 +1158,7 @@ function handleClipboardAskPayload(payload) {
     });
     listen("desktop:timer-fired", (ev) => {
       const p = ev.payload || {};
-      playGentleChime(2);
+      playChimeStyle("music_box", 2);
       const isFocus = p.kind === "focus";
       const title = isFocus ? `🍅 ${p.label || "Focus Session"} Complete!` : `⏱ Reminder: ${p.label || "Time's up!"}`;
       renderAlarmOrTimerCard(title, p.spokenText || "Time is up!", p.label || "Reminder", true);
@@ -917,7 +1168,7 @@ function handleClipboardAskPayload(payload) {
     });
     listen("desktop:alarm-fired", (ev) => {
       const p = ev.payload || {};
-      if (p.playChime !== false) playGentleChime(3);
+      if (p.playChime !== false) playChimeStyle(p.chimeStyle || "music_box", 3);
       renderAlarmOrTimerCard(
         `⏰ Alarm ${p.timeStr || ""} — ${p.label || "Alarm"}`,
         p.spokenText || "Your alarm is ringing!",

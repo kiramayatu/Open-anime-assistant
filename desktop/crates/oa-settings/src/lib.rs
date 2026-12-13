@@ -24,6 +24,8 @@ pub struct DesktopSettings {
     #[serde(default)]
     pub mood: MoodSettings,
     #[serde(default)]
+    pub voice: VoiceSettings,
+    #[serde(default)]
     pub alarms: Vec<AlarmEntry>,
     #[serde(default)]
     pub first_run_completed: bool,
@@ -161,6 +163,43 @@ fn default_alarm_repeat() -> String {
     "daily".to_string()
 }
 
+fn default_chime_style() -> String {
+    "music_box".to_string()
+}
+
+fn default_vad_threshold() -> f32 {
+    0.025
+}
+
+fn default_silence_ms() -> u32 {
+    1200
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSettings {
+    #[serde(default)]
+    pub hands_free_enabled: bool,
+    /// User-configurable wake words (e.g. `["hey hana", "joucho"]`). Empty = respond to all speech when hands-free is enabled.
+    #[serde(default)]
+    pub wake_words: Vec<String>,
+    #[serde(default = "default_vad_threshold")]
+    pub vad_threshold: f32,
+    #[serde(default = "default_silence_ms")]
+    pub silence_ms: u32,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            hands_free_enabled: false,
+            wake_words: Vec::new(),
+            vad_threshold: default_vad_threshold(),
+            silence_ms: default_silence_ms(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AlarmEntry {
@@ -174,6 +213,8 @@ pub struct AlarmEntry {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub play_chime: bool,
+    #[serde(default = "default_chime_style")]
+    pub chime_style: String,
     #[serde(default = "default_true")]
     pub speak_wakeup: bool,
     #[serde(default)]
@@ -356,10 +397,26 @@ impl DesktopSettings {
             ) {
                 alarm.repeat = default_alarm_repeat();
             }
+            if !matches!(
+                alarm.chime_style.as_str(),
+                "music_box" | "morning_bell" | "soft_chime" | "retro_8bit" | "custom"
+            ) {
+                alarm.chime_style = default_chime_style();
+            }
             if alarm.label.trim().is_empty() {
                 alarm.label = "Alarm".to_string();
             }
         }
+        self.voice.vad_threshold = self.voice.vad_threshold.clamp(0.005, 0.15);
+        self.voice.silence_ms = self.voice.silence_ms.clamp(400, 4000);
+        self.voice.wake_words = self
+            .voice
+            .wake_words
+            .iter()
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .take(12)
+            .collect();
         self.stealth.duration_minutes = self.stealth.duration_minutes.min(480);
     }
 }
