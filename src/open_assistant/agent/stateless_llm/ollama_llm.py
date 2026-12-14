@@ -31,6 +31,7 @@ class OllamaLLM(AsyncLLM):
         try:
             # preload model with a vision-friendly context window (default 8192)
             num_ctx = int(os.getenv("OLV_OLLAMA_NUM_CTX", "8192"))
+            self.num_ctx = num_ctx
             logger.info(f"Preloading model for Ollama (num_ctx={num_ctx})")
             # Send the POST request to preload model
             logger.debug(

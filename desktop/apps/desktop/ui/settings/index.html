@@ -80,6 +80,10 @@
             Walk / roam around the bottom desktop area
           </label>
           <label class="row">
+            <input id="windowPerchEnabled" type="checkbox" />
+            Perch &amp; walk on top of open application windows (Shimeji mode)
+          </label>
+          <label class="row">
             <input id="pauseOnHover" type="checkbox" />
             Pause walking when hovering mouse over companion
           </label>
@@ -274,6 +278,10 @@
             <input id="autoOpenOnReminder" type="checkbox" />
             Auto-open Bubble Chat when proactive calendar reminders arrive
           </label>
+          <label class="row">
+            <input id="persistHistory" type="checkbox" />
+            Save recent Bubble Chat history across restarts (up to 80 messages)
+          </label>
           <label>
             Auto-dismiss after (seconds, 0 = stay open)
             <input id="autoDismissSecs" type="number" min="0" max="300" />
@@ -341,6 +349,7 @@
           </label>
           <div class="actions-inline">
             <button id="btn-test-translate" class="secondary-btn" type="button">Snip &amp; Translate Now</button>
+            <button id="btn-live-audio-sub" class="secondary-btn" type="button">🔊 Live Audio Subtitles</button>
             <button id="btn-test-proactive" class="secondary-btn" type="button">Test Proactive Now</button>
             <button id="btn-clear-screen-cache" class="secondary-btn" type="button">Clear RAM Cache</button>
             <span id="screen-cache-status" class="status-text"></span>
@@ -363,6 +372,18 @@
           <label class="row">
             <input id="meetingAutoHide" type="checkbox" />
             Linux Meeting Auto-Hide (only polls while Stealth is armed)
+          </label>
+          <label class="row">
+            <input id="fullscreenAutoStealth" type="checkbox" />
+            Smart Fullscreen Auto-Pause (pause proactive speaking &amp; screenshots during fullscreen games/videos)
+          </label>
+          <label class="row">
+            <input id="autoHideOverlayOnDnd" type="checkbox" />
+            Also temporarily hide companion overlay while in fullscreen or DND apps
+          </label>
+          <label>
+            Do-Not-Disturb App / Window Keywords (comma-separated, e.g. zoom, teams, obs, discord)
+            <input id="dndAppKeywords" type="text" placeholder="zoom, teams, webex, obs, discord, meet.google.com" />
           </label>
           <div class="actions-inline">
             <button id="btn-stealth-arm" class="secondary-btn" type="button">Arm Stealth Now</button>

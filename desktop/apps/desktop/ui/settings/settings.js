@@ -44,6 +44,7 @@ function populate(cfg, apiKey) {
       ? ""
       : String(cfg.companion.monitorIndex);
   $("walkEnabled").checked = cfg.companion.walkEnabled;
+  if ($("windowPerchEnabled")) $("windowPerchEnabled").checked = cfg.companion.windowPerchEnabled !== false;
   $("pauseOnHover").checked = cfg.companion.pauseOnHover;
   $("startVisible").checked = cfg.companion.startVisible;
   $("voiceReactions").checked = cfg.companion.voiceReactions !== false;
@@ -63,6 +64,7 @@ function populate(cfg, apiKey) {
   $("bubbleTheme").value = cfg.bubble.theme;
   $("bubbleFontSize").value = cfg.bubble.fontSize;
   $("autoOpenOnReminder").checked = cfg.bubble.autoOpenOnReminder;
+  if ($("persistHistory")) $("persistHistory").checked = cfg.bubble.persistHistory !== false;
   $("autoDismissSecs").value = cfg.bubble.autoDismissSecs;
 
   $("cronEnabled").checked = cfg.screenRead.cronEnabled;
@@ -81,6 +83,13 @@ function populate(cfg, apiKey) {
   $("stealthEnabled").checked = cfg.stealth.enabled;
   $("stealthDuration").value = cfg.stealth.durationMinutes;
   $("meetingAutoHide").checked = cfg.stealth.meetingAutoHide;
+  if ($("fullscreenAutoStealth")) $("fullscreenAutoStealth").checked = cfg.stealth.fullscreenAutoStealth !== false;
+  if ($("autoHideOverlayOnDnd")) $("autoHideOverlayOnDnd").checked = Boolean(cfg.stealth.autoHideOverlayOnDnd);
+  if ($("dndAppKeywords")) {
+    $("dndAppKeywords").value = Array.isArray(cfg.stealth.dndAppKeywords)
+      ? cfg.stealth.dndAppKeywords.join(", ")
+      : "";
+  }
 
   $("hkToggleBubble").value = cfg.hotkeys.toggleBubble;
   $("hkCaptureScreen").value = cfg.hotkeys.captureScreen;
@@ -144,6 +153,7 @@ function collect() {
       scale: Number($("spriteSize").value) / 192,
       opacity: Number($("opacity").value) / 100,
       walkEnabled: $("walkEnabled").checked,
+      windowPerchEnabled: $("windowPerchEnabled") ? $("windowPerchEnabled").checked : true,
       walkSpeed: Number($("walkSpeed").value),
       pauseOnHover: $("pauseOnHover").checked,
       startVisible: $("startVisible").checked,
@@ -159,6 +169,7 @@ function collect() {
       theme: $("bubbleTheme").value,
       fontSize: Number($("bubbleFontSize").value) || 13,
       autoOpenOnReminder: $("autoOpenOnReminder").checked,
+      persistHistory: $("persistHistory") ? $("persistHistory").checked : true,
       autoDismissSecs: Number($("autoDismissSecs").value) || 0,
     },
     screenRead: {
@@ -179,6 +190,13 @@ function collect() {
       enabled: $("stealthEnabled").checked,
       durationMinutes: Number($("stealthDuration").value) || 0,
       meetingAutoHide: $("meetingAutoHide").checked,
+      fullscreenAutoStealth: $("fullscreenAutoStealth") ? $("fullscreenAutoStealth").checked : true,
+      autoHideOverlayOnDnd: $("autoHideOverlayOnDnd") ? $("autoHideOverlayOnDnd").checked : false,
+      dndAppKeywords: ($("dndAppKeywords")?.value || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 32),
     },
     hotkeys: {
       toggleBubble: $("hkToggleBubble").value.trim(),
@@ -661,6 +679,17 @@ $("btn-test-translate")?.addEventListener("click", async () => {
   } catch (err) {
     const el = $("screen-cache-status");
     if (el) el.textContent = `Region translator error: ${err}`;
+  }
+});
+
+$("btn-live-audio-sub")?.addEventListener("click", async () => {
+  if (!invoke) return;
+  const el = $("screen-cache-status");
+  try {
+    const on = await invoke("toggle_live_audio_subtitles");
+    if (el) el.textContent = on ? "🔊 Live Desktop Audio Subtitles ON." : "🔇 Live Desktop Audio Subtitles stopped.";
+  } catch (err) {
+    if (el) el.textContent = `Live audio error: ${err}`;
   }
 });
 

@@ -37,6 +37,15 @@ impl Default for WorkArea {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct PerchSurface {
+    pub id: String,
+    pub left_x: f32,
+    pub right_x: f32,
+    pub top_y: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct WalkerState {
     pub x: f32,
     pub y: f32,
@@ -47,6 +56,8 @@ pub struct WalkerState {
     pub walk_enabled: bool,
     pub walk_speed: f32,
     pub pause_on_hover: bool,
+    pub window_perch_enabled: bool,
+    pub perched_on: Option<PerchSurface>,
     pub state_timer_secs: f32,
     pub idle_elapsed_secs: f32,
     pub vy: f32,
@@ -67,6 +78,8 @@ impl WalkerState {
             walk_enabled: true,
             walk_speed: 55.0,
             pause_on_hover: true,
+            window_perch_enabled: true,
+            perched_on: None,
             state_timer_secs: 3.0,
             idle_elapsed_secs: 0.0,
             vy: 0.0,
@@ -87,6 +100,7 @@ impl WalkerState {
 
     pub fn begin_drag(&mut self) {
         self.action = PetAction::Dragged;
+        self.perched_on = None;
         self.vy = 0.0;
         self.idle_elapsed_secs = 0.0;
     }
@@ -102,6 +116,69 @@ impl WalkerState {
             self.action = PetAction::Idle;
             self.state_timer_secs = 2.0;
             self.vy = 0.0;
+        }
+    }
+
+    /// Try to snap onto a desktop window's top titlebar edge when dropped near it.
+    pub fn try_snap_to_surface(&mut self, surfaces: &[PerchSurface], tolerance_y: f32) -> bool {
+        if !self.window_perch_enabled {
+            self.perched_on = None;
+            return false;
+        }
+        let center_x = self.x + self.pet_width * 0.5;
+        let feet_y = self.y + self.pet_height;
+        let mut best: Option<(&PerchSurface, f32)> = None;
+        for s in surfaces {
+            if s.right_x - s.left_x < self.pet_width * 0.9 {
+                continue;
+            }
+            if center_x >= s.left_x && center_x <= s.right_x {
+                let dy = (feet_y - s.top_y).abs();
+                if dy <= tolerance_y && best.is_none_or(|(_, d)| dy < d) {
+                    best = Some((s, dy));
+                }
+            }
+        }
+        if let Some((surf, _)) = best {
+            self.y = surf.top_y - self.pet_height;
+            self.vy = 0.0;
+            let min_x = surf.left_x;
+            let max_x = (surf.right_x - self.pet_width).max(min_x);
+            self.x = self.x.clamp(min_x, max_x);
+            self.perched_on = Some(surf.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reconcile the current perched window against freshly-polled OS window rects.
+    /// If the perched window moved slightly, follow it; if closed/minimized or perched mode
+    /// disabled, detach so gravity drops the pet naturally.
+    pub fn sync_perch_surfaces(&mut self, surfaces: &[PerchSurface]) {
+        if !self.window_perch_enabled {
+            self.perched_on = None;
+            return;
+        }
+        let Some(current) = self.perched_on.clone() else {
+            return;
+        };
+        if let Some(updated) = surfaces.iter().find(|s| s.id == current.id) {
+            let dx = updated.left_x - current.left_x;
+            let dy = updated.top_y - current.top_y;
+            if dx.abs() > 260.0 || dy.abs() > 260.0 {
+                // Window jumped far away -> let pet drop cleanly
+                self.perched_on = None;
+                return;
+            }
+            self.x += dx;
+            self.y = updated.top_y - self.pet_height;
+            let min_x = updated.left_x;
+            let max_x = (updated.right_x - self.pet_width).max(min_x);
+            self.x = self.x.clamp(min_x, max_x);
+            self.perched_on = Some(updated.clone());
+        } else {
+            self.perched_on = None;
         }
     }
 
@@ -138,8 +215,27 @@ impl WalkerState {
             return;
         }
 
-        // Apply gravity back toward the taskbar/bottom floor if lifted above it.
-        let floor_y = (work_area.y + work_area.height - self.pet_height).max(work_area.y);
+        // Apply gravity back toward the perched window top or monitor bottom floor.
+        let (min_x, max_x, floor_y) = if let Some(ref surf) = self.perched_on {
+            if self.window_perch_enabled {
+                let s_min = surf.left_x.max(work_area.x);
+                let s_max = (surf.right_x - self.pet_width)
+                    .min(work_area.x + work_area.width - self.pet_width)
+                    .max(s_min);
+                let s_floor = (surf.top_y - self.pet_height).max(work_area.y);
+                (s_min, s_max, s_floor)
+            } else {
+                let w_min = work_area.x;
+                let w_max = (work_area.x + work_area.width - self.pet_width).max(w_min);
+                let w_floor = (work_area.y + work_area.height - self.pet_height).max(work_area.y);
+                (w_min, w_max, w_floor)
+            }
+        } else {
+            let w_min = work_area.x;
+            let w_max = (work_area.x + work_area.width - self.pet_width).max(w_min);
+            let w_floor = (work_area.y + work_area.height - self.pet_height).max(work_area.y);
+            (w_min, w_max, w_floor)
+        };
         if self.y < floor_y - 0.5 {
             self.vy += 980.0 * dt;
             self.y = (self.y + self.vy * dt).min(floor_y);
@@ -173,9 +269,6 @@ impl WalkerState {
             self.clamp_to_work_area(work_area);
             return;
         }
-
-        let min_x = work_area.x;
-        let max_x = (work_area.x + work_area.width - self.pet_width).max(min_x);
 
         match self.action {
             PetAction::WalkLeft => {
@@ -268,6 +361,46 @@ mod tests {
         w.action = PetAction::WalkRight;
         w.tick(0.05, area, true);
         assert_eq!(w.action, PetAction::Idle);
+    }
+
+    #[test]
+    fn walker_perches_on_window_top_walks_bounds_and_drops_when_closed() {
+        let area = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+        };
+        let surf = PerchSurface {
+            id: "0x1234".to_string(),
+            left_x: 400.0,
+            right_x: 900.0,
+            top_y: 300.0,
+        };
+        let mut w = WalkerState::new(area, 100.0, 100.0);
+        w.begin_drag();
+        // Drop right above the window top edge (feet at 290, window top at 300 -> within tolerance)
+        w.drag_to(500.0, 190.0, area);
+        w.end_drag();
+        assert!(w.try_snap_to_surface(&[surf.clone()], 32.0));
+        assert_eq!(w.y, 200.0);
+        assert!(w.perched_on.is_some());
+
+        // Walking left should bounce at window left_x (400.0)
+        w.x = 402.0;
+        w.action = PetAction::WalkLeft;
+        w.state_timer_secs = 10.0;
+        w.tick(0.2, area, false);
+        assert_eq!(w.x, 400.0);
+        assert_eq!(w.action, PetAction::WalkRight);
+
+        // Window closes -> sync detaches and gravity pulls pet to floor
+        w.sync_perch_surfaces(&[]);
+        assert!(w.perched_on.is_none());
+        for _ in 0..60 {
+            w.tick(0.05, area, false);
+        }
+        assert_eq!(w.y, area.height - 100.0);
     }
 }
 

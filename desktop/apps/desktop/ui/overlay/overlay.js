@@ -48,6 +48,9 @@ const state = {
   movedDuringDrag: false,
   monitors: [],
   workArea: { x: 0, y: 0, width: 1920, height: 1036 },
+  windowRects: [],
+  perchedWindow: null,
+  lastWindowPollTs: 0,
   x: 1700,
   y: 912,
   lastPosKey: "",
@@ -354,6 +357,8 @@ petHitbox.addEventListener("mousedown", (e) => {
   state.dragTiltDeg = 0;
   state.dragStartPetX = state.x;
   state.dragStartPetY = state.y;
+  state.perchedWindow = null;
+  refreshWindowRects(true);
   if (state.grabHoldTimer) clearTimeout(state.grabHoldTimer);
   state.grabHoldTimer = setTimeout(() => {
     if (state.dragging) {
@@ -411,11 +416,23 @@ window.addEventListener("mouseup", () => {
   state.dragging = false;
   state.grabbed = false;
   state.dragTiltDeg = 0;
-  const { h: petH } = currentPetDimensions();
+  const { w: petW, h: petH } = currentPetDimensions();
   const floorY = Math.max(state.workArea.y, state.workArea.y + state.workArea.height - petH);
-  if (state.movedDuringDrag && state.y < floorY - 4) {
-    state.action = "fall";
-    state.vy = 0;
+  if (state.movedDuringDrag) {
+    const snapped = trySnapToWindowTop(petW, petH, 42);
+    if (snapped) {
+      state.action = "sit";
+      state.vy = 0;
+      state.stateTimer = 4.0;
+      state.landSquashTimer = 0.22;
+      syncPosition(true);
+    } else if (state.y < floorY - 4) {
+      state.action = "fall";
+      state.vy = 0;
+    } else {
+      state.action = "idle";
+      state.stateTimer = 2.5;
+    }
   } else {
     state.action = "idle";
     state.stateTimer = 2.5;
@@ -424,6 +441,80 @@ window.addEventListener("mouseup", () => {
     triggerVoiceReaction("touch");
   }
 });
+
+let windowPollInFlight = false;
+function refreshWindowRects(force = false) {
+  if (!invoke || windowPollInFlight) return;
+  if (state.settings?.companion?.windowPerchEnabled === false) {
+    state.perchedWindow = null;
+    state.windowRects = [];
+    return;
+  }
+  const now = performance.now();
+  if (!force && now - state.lastWindowPollTs < 750) return;
+  state.lastWindowPollTs = now;
+  windowPollInFlight = true;
+  invoke("os_list_window_rects")
+    .then((rects) => {
+      state.windowRects = Array.isArray(rects) ? rects : [];
+      reconcilePerchedWindow();
+    })
+    .catch(() => {})
+    .finally(() => {
+      windowPollInFlight = false;
+    });
+}
+
+function trySnapToWindowTop(petW, petH, toleranceY = 32) {
+  if (state.settings?.companion?.windowPerchEnabled === false) return false;
+  if (!Array.isArray(state.windowRects) || state.windowRects.length === 0) return false;
+  const centerX = state.x + (petW + 12) * 0.5;
+  const feetY = state.y + petH;
+  let best = null;
+  let bestDy = Infinity;
+  for (const r of state.windowRects) {
+    if (!r || r.width < petW * 0.9 || r.y < state.workArea.y + 24) continue;
+    if (centerX >= r.x && centerX <= r.x + r.width) {
+      const dy = Math.abs(feetY - r.y);
+      if (dy <= toleranceY && dy < bestDy) {
+        best = r;
+        bestDy = dy;
+      }
+    }
+  }
+  if (!best) return false;
+  state.perchedWindow = { ...best };
+  const pMinX = best.x;
+  const pMaxX = Math.max(pMinX, best.x + best.width - (petW + 12));
+  state.x = Math.max(pMinX, Math.min(pMaxX, state.x));
+  state.y = Math.max(state.workArea.y, best.y - petH + 6);
+  return true;
+}
+
+function reconcilePerchedWindow() {
+  if (!state.perchedWindow) return;
+  if (state.settings?.companion?.windowPerchEnabled === false) {
+    state.perchedWindow = null;
+    return;
+  }
+  const updated = state.windowRects.find((r) => r && r.id === state.perchedWindow.id);
+  if (!updated) {
+    state.perchedWindow = null;
+    return;
+  }
+  const dx = updated.x - state.perchedWindow.x;
+  const dy = updated.y - state.perchedWindow.y;
+  if (Math.abs(dx) > 260 || Math.abs(dy) > 260) {
+    state.perchedWindow = null;
+    return;
+  }
+  const { w: petW, h: petH } = currentPetDimensions();
+  state.perchedWindow = { ...updated };
+  const pMinX = updated.x;
+  const pMaxX = Math.max(pMinX, updated.x + updated.width - (petW + 12));
+  state.x = Math.max(pMinX, Math.min(pMaxX, state.x + dx));
+  state.y = Math.max(state.workArea.y, updated.y - petH + 6);
+}
 
 // Procedural 2D Chibi Hana sprite
 function drawChibi(t) {
@@ -537,16 +628,47 @@ function loop(now) {
   state.animTime += dt;
 
   const { w: petW, h: petH } = currentPetDimensions();
-  const minX = state.workArea.x;
-  const maxX = Math.max(minX, state.workArea.x + state.workArea.width - (petW + 12));
-  const floorY = Math.max(state.workArea.y, state.workArea.y + state.workArea.height - petH);
+  const perchEnabled = state.settings?.companion?.windowPerchEnabled !== false;
+  if (!perchEnabled && state.perchedWindow) {
+    state.perchedWindow = null;
+  }
+  if (state.perchedWindow || state.action === "fall") {
+    refreshWindowRects(false);
+  }
+  const perched = perchEnabled ? state.perchedWindow : null;
+  const minX = perched ? Math.max(state.workArea.x, perched.x) : state.workArea.x;
+  const maxX = perched
+    ? Math.max(minX, Math.min(state.workArea.x + state.workArea.width, perched.x + perched.width) - (petW + 12))
+    : Math.max(minX, state.workArea.x + state.workArea.width - (petW + 12));
+  const floorY = perched
+    ? Math.max(state.workArea.y, perched.y - petH + 6)
+    : Math.max(state.workArea.y, state.workArea.y + state.workArea.height - petH);
 
   if (!state.dragging) {
     if (state.y < floorY - 0.5) {
+      const prevFeetY = state.y + petH;
       state.action = "fall";
       state.vy += 1180 * dt;
       state.y = Math.min(floorY, state.y + state.vy * dt);
-      if (state.y >= floorY) {
+      const nextFeetY = state.y + petH;
+      // Catch a window top edge mid-fall if Shimeji perching is enabled
+      if (perchEnabled && !state.perchedWindow && Array.isArray(state.windowRects)) {
+        const centerX = state.x + (petW + 12) * 0.5;
+        for (const r of state.windowRects) {
+          if (!r || r.width < petW * 0.9 || r.y < state.workArea.y + 24) continue;
+          if (centerX >= r.x && centerX <= r.x + r.width && prevFeetY <= r.y + 8 && nextFeetY >= r.y) {
+            state.perchedWindow = { ...r };
+            state.y = Math.max(state.workArea.y, r.y - petH + 6);
+            state.vy = 0;
+            state.action = "sit";
+            state.stateTimer = 4.0;
+            state.landSquashTimer = 0.22;
+            triggerVoiceReaction("drop");
+            break;
+          }
+        }
+      }
+      if (!state.perchedWindow && state.y >= floorY) {
         state.vy = 0;
         state.action = "idle";
         state.stateTimer = 2.0;

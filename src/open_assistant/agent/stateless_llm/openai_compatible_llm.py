@@ -6,6 +6,7 @@ endpoints for language generation.
 import base64
 import io
 import os
+import re
 from typing import AsyncIterator, List, Dict, Any
 from openai import (
     AsyncStream,
@@ -27,6 +28,53 @@ from ...mcpp.types import ToolCallObject
 def _is_local_endpoint(base_url: str) -> bool:
     lower = (base_url or "").lower()
     return any(h in lower for h in ("127.0.0.1", "localhost", "[::1]", "0.0.0.0"))
+
+
+def _is_ollama_endpoint(base_url: str) -> bool:
+    lower = (base_url or "").lower()
+    return ":11434" in lower or "ollama" in lower
+
+
+def _strip_historical_images(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip inline image_url payloads from all turns except the newest user message."""
+    last_user_idx = -1
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "user":
+            last_user_idx = i
+            break
+    if last_user_idx <= 0:
+        return messages
+
+    cleaned: List[Dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        content = msg.get("content")
+        if idx == last_user_idx or not isinstance(content, list):
+            cleaned.append(msg)
+            continue
+        text_parts = [p for p in content if not (isinstance(p, dict) and p.get("type") == "image_url")]
+        if len(text_parts) == len(content):
+            cleaned.append(msg)
+        else:
+            if not text_parts:
+                text_parts = [{"type": "text", "text": "[Image shared earlier]"}]
+            cleaned.append({**msg, "content": text_parts})
+    return cleaned
+
+
+def _strip_prompt_tool_schemas(text: str) -> str:
+    """Remove bulky prompt-mode tool XML/JSON schemas when recovering from context overflow."""
+    if not isinstance(text, str) or len(text) < 500:
+        return text
+    stripped = re.sub(r"<tools>.*?</tools>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    stripped = re.sub(
+        r"(?is)\n##\s*(?:Available\s+)?Tools\b.*",
+        "\n",
+        stripped,
+    )
+    stripped = stripped.strip()
+    if len(stripped) > 2400:
+        stripped = stripped[:2400].rstrip() + "\n[System context condensed to fit model context window]"
+    return stripped
 
 
 def _shrink_data_url(url: str, max_edge: int) -> str:
@@ -115,6 +163,11 @@ class AsyncLLM(StatelessLLMInterface):
             api_key=llm_api_key,
         )
         self.support_tools = True
+        self.num_ctx: int | None = (
+            int(os.getenv("OLV_OLLAMA_NUM_CTX", "8192"))
+            if _is_ollama_endpoint(self.base_url)
+            else None
+        )
 
         logger.info(
             f"Initialized AsyncLLM with the parameters: {self.base_url}, {self.model}"
@@ -158,6 +211,7 @@ class AsyncLLM(StatelessLLMInterface):
                     *messages,
                 ]
             if _is_local_endpoint(self.base_url):
+                messages_with_system = _strip_historical_images(messages_with_system)
                 local_max_edge = int(os.getenv("OLV_LOCAL_VISION_MAX_EDGE", "1024"))
                 messages_with_system = _shrink_message_images(
                     messages_with_system, max_edge=local_max_edge
@@ -184,6 +238,8 @@ class AsyncLLM(StatelessLLMInterface):
             }
             if effective_tool_choice is not NOT_GIVEN:
                 create_kwargs["tool_choice"] = effective_tool_choice
+            if self.num_ctx and self.num_ctx > 0:
+                create_kwargs["extra_body"] = {"options": {"num_ctx": int(self.num_ctx)}}
 
             try:
                 stream: AsyncStream[
@@ -191,7 +247,19 @@ class AsyncLLM(StatelessLLMInterface):
                 ] = await self.client.chat.completions.create(**create_kwargs)
             except APIError as tc_err:
                 tc_err_str = str(tc_err).lower()
-                if "tool_choice" in create_kwargs and "does not support tools" not in tc_err_str:
+                if "extra_body" in create_kwargs and (
+                    "options" in tc_err_str
+                    or "extra_forbidden" in tc_err_str
+                    or "unrecognized request argument" in tc_err_str
+                    or "unknown field" in tc_err_str
+                ):
+                    logger.warning(
+                        f"Provider rejected Ollama extra_body options ({tc_err}); retrying without extra_body."
+                    )
+                    create_kwargs.pop("extra_body", None)
+                    self.num_ctx = None
+                    stream = await self.client.chat.completions.create(**create_kwargs)
+                elif "tool_choice" in create_kwargs and "does not support tools" not in tc_err_str:
                     logger.warning(
                         f"Provider rejected tool_choice={effective_tool_choice} ({tc_err}); retrying without tool_choice."
                     )
@@ -201,23 +269,38 @@ class AsyncLLM(StatelessLLMInterface):
                     "exceed_context_size_error" in tc_err_str
                     or "exceeds the available context size" in tc_err_str
                     or "maximum context length" in tc_err_str
+                    or "context length exceeded" in tc_err_str
                 ):
                     sys_msgs = [m for m in messages_with_system if m.get("role") == "system"]
                     non_sys = [m for m in messages_with_system if m.get("role") != "system"]
-                    trimmed = sys_msgs + non_sys[-4:]
+                    trimmed = _strip_historical_images(sys_msgs + non_sys[-4:])
                     if len(trimmed) >= len(messages_with_system) and len(non_sys) > 1:
-                        trimmed = sys_msgs + non_sys[-1:]
+                        trimmed = _strip_historical_images(sys_msgs + non_sys[-1:])
                     trimmed = _shrink_message_images(trimmed, max_edge=768)
                     logger.warning(
-                        f"Prompt exceeded context window ({self.model}); downscaled images to 768px and trimmed history from {len(messages_with_system)} to {len(trimmed)} messages, retrying."
+                        f"Prompt exceeded context window ({self.model}); stripped old images, downscaled current images to 768px, and trimmed history from {len(messages_with_system)} to {len(trimmed)} messages, retrying."
                     )
                     create_kwargs["messages"] = trimmed
+                    if _is_ollama_endpoint(self.base_url):
+                        target_ctx = max(8192, int(self.num_ctx or 8192))
+                        create_kwargs["extra_body"] = {"options": {"num_ctx": target_ctx}}
                     try:
                         stream = await self.client.chat.completions.create(**create_kwargs)
                     except APIError:
-                        # Final fallback: system prompt + current user message with 512px images
-                        minimal = _shrink_message_images(sys_msgs + non_sys[-1:], max_edge=512)
+                        # Final fallback: condense verbose prompt-mode tool schemas + current user message with 512px images
+                        compact_sys = [
+                            {**m, "content": _strip_prompt_tool_schemas(m.get("content", ""))}
+                            for m in sys_msgs
+                        ]
+                        minimal = _shrink_message_images(
+                            compact_sys + non_sys[-1:], max_edge=512
+                        )
                         create_kwargs["messages"] = minimal
+                        create_kwargs["tools"] = NOT_GIVEN
+                        create_kwargs.pop("tool_choice", None)
+                        logger.warning(
+                            f"Second context-overflow retry ({self.model}): condensed system prompt and downscaled images to 512px."
+                        )
                         stream = await self.client.chat.completions.create(**create_kwargs)
                 else:
                     raise

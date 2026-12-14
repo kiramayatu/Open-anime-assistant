@@ -7,37 +7,57 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_subtitles;
 mod mood_alarms;
+mod snip_watch;
 mod sprites;
+mod timers_todos;
 mod updater;
 
+use audio_subtitles::{
+    live_audio_status, set_live_audio_paused, start_live_audio_subtitles,
+    stop_live_audio_subtitles, toggle_live_audio_subtitles,
+};
 use chrono::{DateTime, Datelike, Local, Timelike};
 use mood_alarms::{
-    alarm_matches_weekday, current_day_slot, custom_alarm_sound_path, load_mood_state, load_todos,
-    resolve_mood_line, save_mood_state, save_todos, ActiveTimer, CompanionMoodState, TodoItem,
+    alarm_matches_weekday, current_day_slot, load_mood_state, resolve_mood_line, save_mood_state,
+    ActiveTimer, CompanionMoodState,
 };
 use oa_client::{build_ws_url, test_connection, ClientConfig, ConnectionTestResult};
 use oa_os::backend::{find_backend_root, is_local_server_url, BackendProcess};
 use oa_os::clipboard::{classify_clipboard_text, read_clipboard_text};
-use oa_os::foreground::{read_active_window, read_running_apps, ActiveWindowInfo};
+use oa_os::foreground::{
+    is_active_window_fullscreen, list_visible_window_rects, matches_dnd_keywords,
+    read_active_window, read_running_apps, ActiveWindowInfo, DesktopWindowRect,
+};
 use oa_os::media::{read_now_playing, NowPlayingInfo};
 use oa_os::scheduler::is_screen_read_due;
-use oa_os::screenshot::{
-    capture_screen, crop_data_url_region, is_screen_changed, CaptureRegion, CapturedScreen,
-};
+use oa_os::screenshot::{capture_screen, is_screen_changed, CaptureRegion, CapturedScreen};
 use oa_os::stealth::{detect_active_meeting_or_screenshare, StealthController, StealthStatus};
 use oa_pet::bubble::BubbleState;
 use oa_pet::walker::{WalkerState, WorkArea};
 use oa_settings::{AlarmEntry, DesktopSettings, SettingsStore};
 use serde::Serialize;
+use snip_watch::{
+    pin_last_region_watch, pin_watch_status, set_pin_watch_paused, snip_cancel,
+    snip_get_frozen_screenshot, snip_get_session, start_pin_watch_region, start_region_translate,
+    stop_pin_watch, submit_pin_watch_region, submit_region_translate,
+    trigger_region_translate_internal, trigger_region_translate_internal_with_mode,
+};
 use sprites::{
     build_stored_zip, custom_sprite_path, delete_user_sprite_pack, discover_sprite_packs,
     encode_sprite_data_url, read_sprite_meta, sanitize_pack_id, user_sprite_packs_dir,
     write_sprite_meta, SPRITE_SLOTS,
 };
+use timers_todos::{
+    alarm_delete, alarm_list, alarm_load_custom_sound, alarm_save_custom_sound, alarm_snooze,
+    alarm_upsert, chat_history_clear, chat_history_load, chat_history_save,
+    settings_export_backup, settings_import_backup, timer_cancel, timer_list, timer_start,
+    todo_add, todo_clear_done, todo_delete, todo_list, todo_toggle,
+};
 use updater::{check_for_updates, get_app_version, open_external_url};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -49,35 +69,38 @@ use tauri::{
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-struct AppState {
-    store: SettingsStore,
-    settings: Mutex<DesktopSettings>,
-    walker: Mutex<WalkerState>,
-    bubble: Mutex<BubbleState>,
-    stealth: Mutex<StealthController>,
-    backend: Mutex<BackendProcess>,
-    boss_hidden: Mutex<bool>,
-    last_dhash: Mutex<Option<u64>>,
-    last_context_sig: Mutex<String>,
-    last_screen_run: Mutex<Option<DateTime<Local>>>,
-    screen_cache: Mutex<VecDeque<CachedScreenEntry>>,
-    frozen_snip: Mutex<Option<String>>,
-    snip_mode: Mutex<String>,
-    snip_monitor_region: Mutex<Option<CaptureRegion>>,
-    last_snip_region: Mutex<Option<CaptureRegion>>,
-    pin_watch_gen: Arc<AtomicU64>,
-    pin_watch_active: Arc<AtomicBool>,
-    pin_watch_paused: Arc<AtomicBool>,
-    pin_watch_last: Mutex<Option<serde_json::Value>>,
-    ptt_active: Mutex<bool>,
-    active_streak_secs: Mutex<u64>,
-    active_timers: Mutex<Vec<ActiveTimer>>,
-    mood_state: Mutex<CompanionMoodState>,
+pub(crate) struct AppState {
+    pub(crate) store: SettingsStore,
+    pub(crate) settings: Mutex<DesktopSettings>,
+    pub(crate) walker: Mutex<WalkerState>,
+    pub(crate) bubble: Mutex<BubbleState>,
+    pub(crate) stealth: Mutex<StealthController>,
+    pub(crate) backend: Mutex<BackendProcess>,
+    pub(crate) boss_hidden: Mutex<bool>,
+    pub(crate) last_dhash: Mutex<Option<u64>>,
+    pub(crate) last_context_sig: Mutex<String>,
+    pub(crate) last_screen_run: Mutex<Option<DateTime<Local>>>,
+    pub(crate) screen_cache: Mutex<VecDeque<CachedScreenEntry>>,
+    pub(crate) frozen_snip: Mutex<Option<String>>,
+    pub(crate) snip_mode: Mutex<String>,
+    pub(crate) snip_monitor_region: Mutex<Option<CaptureRegion>>,
+    pub(crate) last_snip_region: Mutex<Option<CaptureRegion>>,
+    pub(crate) pin_watch_gen: Arc<AtomicU64>,
+    pub(crate) pin_watch_active: Arc<AtomicBool>,
+    pub(crate) pin_watch_paused: Arc<AtomicBool>,
+    pub(crate) pin_watch_last: Mutex<Option<serde_json::Value>>,
+    pub(crate) audio_sub_gen: Arc<AtomicU64>,
+    pub(crate) audio_sub_active: Arc<AtomicBool>,
+    pub(crate) audio_sub_paused: Arc<AtomicBool>,
+    pub(crate) ptt_active: Mutex<bool>,
+    pub(crate) active_streak_secs: Mutex<u64>,
+    pub(crate) active_timers: Mutex<Vec<ActiveTimer>>,
+    pub(crate) mood_state: Mutex<CompanionMoodState>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CachedScreenEntry {
+pub(crate) struct CachedScreenEntry {
     captured_at: String,
     window: ActiveWindowInfo,
     running_apps: Vec<String>,
@@ -269,7 +292,7 @@ fn position_bubble_above_pet(app: &AppHandle) {
     let _ = bubble.set_position(LogicalPosition::new(bx, by));
 }
 
-fn ensure_bubble_window(app: &AppHandle, show_and_focus: bool) -> tauri::Result<()> {
+pub(crate) fn ensure_bubble_window(app: &AppHandle, show_and_focus: bool) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window("bubble") {
         position_bubble_above_pet(app);
         if show_and_focus {
@@ -471,7 +494,12 @@ fn open_studio_window(_app: &AppHandle, state: &AppState) -> tauri::Result<()> {
             return Ok(());
         }
     };
-    if !api_key.is_empty() {
+    // Only append ?api_key= over HTTPS or local loopback so secrets never leak in plaintext remote HTTP URLs
+    let is_loopback = matches!(
+        parsed.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    );
+    if !api_key.is_empty() && (parsed.scheme() == "https" || is_loopback) {
         parsed.query_pairs_mut().append_pair("api_key", api_key.trim());
     }
     let url = parsed.to_string();
@@ -492,6 +520,31 @@ fn open_studio_window(_app: &AppHandle, state: &AppState) -> tauri::Result<()> {
         let _ = std::process::Command::new("open").arg(&url).spawn();
     }
     Ok(())
+}
+
+pub(crate) fn validate_base64_data_url(data_url: &str, allowed_mimes: &[&str]) -> Result<(), String> {
+    use base64::Engine as _;
+    let Some((header, b64)) = data_url.split_once(',') else {
+        return Err("Malformed data URL (missing comma separator).".to_string());
+    };
+    let h = header.trim().to_ascii_lowercase();
+    let Some(mime) = h
+        .strip_prefix("data:")
+        .and_then(|rest| rest.strip_suffix(";base64"))
+    else {
+        return Err("Data URL must use explicit ';base64,' encoding.".to_string());
+    };
+    if !allowed_mimes.contains(&mime) {
+        return Err(format!("Unsupported media type '{mime}'."));
+    }
+    let payload = b64.trim();
+    if payload.is_empty() {
+        return Err("Data URL base64 payload is empty.".to_string());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map(|_| ())
+        .map_err(|e| format!("Invalid base64 payload: {e}"))
 }
 
 #[tauri::command]
@@ -516,6 +569,10 @@ fn pet_save_custom_sprite(
         if trimmed.len() > 16 * 1024 * 1024 {
             return Err("Sprite image exceeds 16 MB limit.".to_string());
         }
+        validate_base64_data_url(
+            trimmed,
+            &["image/webp", "image/png", "image/gif", "image/jpeg"],
+        )?;
         std::fs::write(&path, trimmed).map_err(|e| e.to_string())?;
         let fname = file_name
             .map(|s| s.trim().to_string())
@@ -817,6 +874,9 @@ fn pet_export_sprite_pack_zip(
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for slot in SPRITE_SLOTS {
         if let Some(path) = pack.poses.get(slot) {
+            if !sprites::is_safe_regular_file(path) {
+                continue;
+            }
             if let Ok(bytes) = std::fs::read(path) {
                 let fname = path
                     .file_name()
@@ -844,6 +904,41 @@ fn os_idle_seconds() -> u64 {
     oa_os::idle::system_idle_seconds()
 }
 
+/// Return visible desktop window bounds converted to logical screen pixels (HiDPI-safe)
+/// for Shimeji window-top perching.
+#[tauri::command]
+async fn os_list_window_rects(app: AppHandle) -> Vec<DesktopWindowRect> {
+    let raw = tokio::task::spawn_blocking(list_visible_window_rects)
+        .await
+        .unwrap_or_default();
+    let mons = app.available_monitors().unwrap_or_default();
+    raw.into_iter()
+        .map(|mut r| {
+            let cx = (r.x + r.width * 0.5).round() as i32;
+            let cy = (r.y + 10.0).round() as i32;
+            let scale = mons
+                .iter()
+                .find(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    cx >= p.x
+                        && cx < p.x + s.width as i32
+                        && cy >= p.y
+                        && cy < p.y + s.height as i32
+                })
+                .map(|m| m.scale_factor().max(0.5) as f32)
+                .unwrap_or(1.0);
+            if (scale - 1.0).abs() > 0.01 {
+                r.x /= scale;
+                r.y /= scale;
+                r.width /= scale;
+                r.height /= scale;
+            }
+            r
+        })
+        .collect()
+}
+
 #[tauri::command]
 fn pet_set_speaking(app: AppHandle, speaking: bool) {
     let _ = app.emit("desktop:speaking-state", speaking);
@@ -868,7 +963,7 @@ async fn pet_speak_reaction(
 }
 
 /// Return the physical bounding rectangle of the monitor where the mouse cursor is currently located.
-fn cursor_monitor_region(app: &AppHandle) -> Option<CaptureRegion> {
+pub(crate) fn cursor_monitor_region(app: &AppHandle) -> Option<CaptureRegion> {
     if let (Ok(cursor), Ok(mons)) = (app.cursor_position(), app.available_monitors()) {
         let cx = cursor.x.round() as i32;
         let cy = cursor.y.round() as i32;
@@ -955,7 +1050,7 @@ fn settings_get(state: State<'_, AppState>) -> DesktopSettings {
     state.settings.lock().unwrap().clone()
 }
 
-fn sync_autostart_and_shortcuts(app: &AppHandle, cfg: &DesktopSettings) {
+pub(crate) fn sync_autostart_and_shortcuts(app: &AppHandle, cfg: &DesktopSettings) {
     // 1. Sync Launch-at-Login
     let autolaunch = app.autolaunch();
     if cfg.hotkeys.launch_at_login {
@@ -1097,6 +1192,7 @@ fn settings_save(
         walker.walk_enabled = saved.companion.walk_enabled;
         walker.walk_speed = saved.companion.walk_speed;
         walker.pause_on_hover = saved.companion.pause_on_hover;
+        walker.window_perch_enabled = saved.companion.window_perch_enabled;
     }
     {
         let mut bubble = state.bubble.lock().unwrap();
@@ -1452,60 +1548,8 @@ fn app_quit(app: AppHandle, state: State<'_, AppState>) {
     app.exit(0);
 }
 
-// ---------------------------------------------------------------------------
-// Phase 2: Screen Region Translator (Snip Overlay -> RAM Crop -> Backend)
-// ---------------------------------------------------------------------------
-async fn trigger_region_translate_internal_with_mode(
-    app: &AppHandle,
-    mode: &str,
-) -> Result<(), String> {
-    let Some(state) = app.try_state::<AppState>() else {
-        return Err("AppState unavailable".to_string());
-    };
-    let region = cursor_monitor_region(app);
-    let captured = tokio::task::spawn_blocking(move || capture_screen(2560, region))
-        .await
-        .map_err(|e| format!("Capture task failed: {e}"))??;
-
-    *state.frozen_snip.lock().unwrap() = Some(captured.data_url);
-    *state.snip_mode.lock().unwrap() = mode.to_string();
-    *state.snip_monitor_region.lock().unwrap() = region;
-
-    // Close existing snip window if any
-    if let Some(existing) = app.get_webview_window("snip") {
-        let _ = existing.close();
-    }
-
-    let (x, y, w, h) = cursor_monitor_logical_rect(app);
-
-    let win = WebviewWindowBuilder::new(app, "snip", WebviewUrl::App("snip/index.html".into()))
-        .title("Screen Region Translator")
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .position(x, y)
-        .inner_size(w, h)
-        .build()
-        .map_err(|e| format!("Failed to open snip overlay: {e}"))?;
-    let app_for_cleanup = app.clone();
-    win.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
-            if let Some(st) = app_for_cleanup.try_state::<AppState>() {
-                *st.frozen_snip.lock().unwrap() = None;
-            }
-        }
-    });
-    let _ = win.set_focus();
-    Ok(())
-}
-
-async fn trigger_region_translate_internal(app: &AppHandle) -> Result<(), String> {
-    trigger_region_translate_internal_with_mode(app, "once").await
-}
-
 /// Return logical `(x, y, width, height)` for the monitor currently under the cursor (HiDPI-safe).
-fn cursor_monitor_logical_rect(app: &AppHandle) -> (f64, f64, f64, f64) {
+pub(crate) fn cursor_monitor_logical_rect(app: &AppHandle) -> (f64, f64, f64, f64) {
     let to_logical = |mon: &tauri::Monitor| -> (f64, f64, f64, f64) {
         let scale = mon.scale_factor().max(0.5);
         let pos = mon.position();
@@ -1548,281 +1592,6 @@ fn cursor_monitor_logical_rect(app: &AppHandle) -> (f64, f64, f64, f64) {
 fn ptt_reset(app: AppHandle, state: State<'_, AppState>) {
     *state.ptt_active.lock().unwrap() = false;
     let _ = app.emit("desktop:ptt-stop", ());
-}
-
-#[tauri::command]
-async fn start_region_translate(app: AppHandle) -> Result<(), String> {
-    trigger_region_translate_internal(&app).await
-}
-
-#[tauri::command]
-fn snip_get_frozen_screenshot(state: State<'_, AppState>) -> String {
-    state
-        .frozen_snip
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_default()
-}
-
-#[tauri::command]
-fn snip_get_session(state: State<'_, AppState>) -> serde_json::Value {
-    let data_url = state
-        .frozen_snip
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_default();
-    let mode = state.snip_mode.lock().unwrap().clone();
-    serde_json::json!({ "dataUrl": data_url, "mode": mode })
-}
-
-#[tauri::command]
-async fn start_pin_watch_region(app: AppHandle) -> Result<(), String> {
-    trigger_region_translate_internal_with_mode(&app, "watch").await
-}
-
-fn compute_physical_subregion(
-    mon: Option<CaptureRegion>,
-    nx: f64,
-    ny: f64,
-    nw: f64,
-    nh: f64,
-) -> Option<CaptureRegion> {
-    let base = mon?;
-    let rx = base.x + (nx.clamp(0.0, 1.0) * f64::from(base.width)).floor() as i32;
-    let ry = base.y + (ny.clamp(0.0, 1.0) * f64::from(base.height)).floor() as i32;
-    let rw = ((nw.clamp(0.0, 1.0) * f64::from(base.width)).round() as u32)
-        .max(24)
-        .min(base.width.saturating_sub((rx - base.x).max(0) as u32));
-    let rh = ((nh.clamp(0.0, 1.0) * f64::from(base.height)).round() as u32)
-        .max(24)
-        .min(base.height.saturating_sub((ry - base.y).max(0) as u32));
-    Some(CaptureRegion {
-        x: rx,
-        y: ry,
-        width: rw,
-        height: rh,
-    })
-}
-
-fn ensure_subtitle_window(app: &AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("subtitle") {
-        let _ = win.show();
-        return Ok(());
-    }
-    let (mx, my, mw, mh) = cursor_monitor_logical_rect(app);
-    let sub_w = 560.0_f64.min(mw - 40.0).max(320.0);
-    let sub_h = 128.0_f64;
-    let sx = mx + (mw - sub_w) * 0.5;
-    let sy = my + mh - sub_h - 68.0;
-
-    let win = WebviewWindowBuilder::new(
-        app,
-        "subtitle",
-        WebviewUrl::App("subtitle/index.html".into()),
-    )
-    .title("Live Screen Subtitles")
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(true)
-    .shadow(false)
-    .position(sx, sy)
-    .inner_size(sub_w, sub_h)
-    .build()
-    .map_err(|e| format!("Failed to open subtitle window: {e}"))?;
-
-    let app_stop = app.clone();
-    win.on_window_event(move |ev| {
-        if matches!(ev, tauri::WindowEvent::Destroyed) {
-            if let Some(st) = app_stop.try_state::<AppState>() {
-                st.pin_watch_gen.fetch_add(1, Ordering::SeqCst);
-                st.pin_watch_active.store(false, Ordering::SeqCst);
-            }
-        }
-    });
-    Ok(())
-}
-
-fn start_pin_watch_loop(app: AppHandle, region: CaptureRegion) -> Result<(), String> {
-    let Some(state) = app.try_state::<AppState>() else {
-        return Err("AppState unavailable".to_string());
-    };
-    let my_gen = state.pin_watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    state.pin_watch_active.store(true, Ordering::SeqCst);
-    state.pin_watch_paused.store(false, Ordering::SeqCst);
-    *state.last_snip_region.lock().unwrap() = Some(region);
-
-    ensure_subtitle_window(&app)?;
-
-    let gen_ref = Arc::clone(&state.pin_watch_gen);
-    let active_ref = Arc::clone(&state.pin_watch_active);
-    let paused_ref = Arc::clone(&state.pin_watch_paused);
-
-    tauri::async_runtime::spawn(async move {
-        let mut prev_hash: Option<u64> = None;
-        let mut ticker = tokio::time::interval(Duration::from_millis(1800));
-        loop {
-            ticker.tick().await;
-            if gen_ref.load(Ordering::SeqCst) != my_gen {
-                break;
-            }
-            if paused_ref.load(Ordering::SeqCst) {
-                continue;
-            }
-            let Some(st) = app.try_state::<AppState>() else {
-                break;
-            };
-            if st.stealth.lock().unwrap().is_active() {
-                continue;
-            }
-            let idle_s = tokio::task::spawn_blocking(os_idle_seconds)
-                .await
-                .unwrap_or(0);
-            if idle_s > 180 {
-                continue;
-            }
-
-            let cap = tokio::task::spawn_blocking(move || capture_screen(1024, Some(region)))
-                .await
-                .ok()
-                .and_then(|r| r.ok());
-            let Some(frame) = cap else {
-                continue;
-            };
-            if !is_screen_changed(prev_hash, frame.dhash, 3) {
-                continue;
-            }
-            prev_hash = Some(frame.dhash);
-
-            let cfg = st.settings.lock().unwrap().clone();
-            let api_key = st.store.load_api_key();
-            let base = cfg.connection.server_url.trim().trim_end_matches('/').to_string();
-            let target_lang = cfg.screen_read.translate_target_lang.clone();
-
-            let _ = app.emit(
-                "desktop:subtitle-updated",
-                serde_json::json!({ "status": "translating", "targetLang": target_lang }),
-            );
-
-            let accept_invalid = cfg.connection.accept_self_signed_tls && is_local_server_url(&base);
-            let Ok(client) = reqwest::Client::builder()
-                .danger_accept_invalid_certs(accept_invalid)
-                .timeout(Duration::from_secs(60))
-                .build()
-            else {
-                continue;
-            };
-
-            let mut req = client
-                .post(format!("{base}/api/translate/region"))
-                .json(&serde_json::json!({
-                    "image_data_url": frame.data_url,
-                    "target_lang": target_lang,
-                }));
-            if !api_key.trim().is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
-            }
-
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        if gen_ref.load(Ordering::SeqCst) != my_gen {
-                            break;
-                        }
-                        let payload = serde_json::json!({
-                            "status": "ok",
-                            "originalText": json.get("original_text").and_then(|v| v.as_str()).unwrap_or(""),
-                            "translatedText": json.get("translated_text").and_then(|v| v.as_str()).unwrap_or(""),
-                            "targetLang": target_lang,
-                        });
-                        *st.pin_watch_last.lock().unwrap() = Some(payload.clone());
-                        let _ = app.emit("desktop:subtitle-updated", &payload);
-                    }
-                }
-                Ok(resp) => {
-                    let _ = app.emit(
-                        "desktop:subtitle-updated",
-                        serde_json::json!({
-                            "status": "error",
-                            "error": format!("Backend HTTP {}", resp.status()),
-                        }),
-                    );
-                }
-                Err(e) => {
-                    let _ = app.emit(
-                        "desktop:subtitle-updated",
-                        serde_json::json!({
-                            "status": "error",
-                            "error": format!("Translation request failed: {e}"),
-                        }),
-                    );
-                }
-            }
-        }
-        if gen_ref.load(Ordering::SeqCst) == my_gen {
-            active_ref.store(false, Ordering::SeqCst);
-        }
-    });
-    Ok(())
-}
-
-#[tauri::command]
-fn submit_pin_watch_region(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    nx: f64,
-    ny: f64,
-    nw: f64,
-    nh: f64,
-) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("snip") {
-        let _ = win.close();
-    }
-    *state.frozen_snip.lock().unwrap() = None;
-    let mon = *state.snip_monitor_region.lock().unwrap();
-    let sub = compute_physical_subregion(mon, nx, ny, nw, nh)
-        .ok_or_else(|| "Could not determine monitor bounds for pinned watch region.".to_string())?;
-    start_pin_watch_loop(app, sub)
-}
-
-#[tauri::command]
-fn pin_last_region_watch(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let reg = (*state.last_snip_region.lock().unwrap())
-        .ok_or_else(|| "No recent snipped region to pin.".to_string())?;
-    start_pin_watch_loop(app, reg)
-}
-
-#[tauri::command]
-fn set_pin_watch_paused(app: AppHandle, state: State<'_, AppState>, paused: bool) {
-    state.pin_watch_paused.store(paused, Ordering::SeqCst);
-    if paused {
-        let _ = app.emit(
-            "desktop:subtitle-updated",
-            serde_json::json!({ "status": "paused" }),
-        );
-    }
-}
-
-#[tauri::command]
-fn stop_pin_watch(app: AppHandle, state: State<'_, AppState>) {
-    state.pin_watch_gen.fetch_add(1, Ordering::SeqCst);
-    state.pin_watch_active.store(false, Ordering::SeqCst);
-    state.pin_watch_paused.store(false, Ordering::SeqCst);
-    if let Some(win) = app.get_webview_window("subtitle") {
-        let _ = win.close();
-    }
-}
-
-#[tauri::command]
-fn pin_watch_status(state: State<'_, AppState>) -> serde_json::Value {
-    serde_json::json!({
-        "active": state.pin_watch_active.load(Ordering::SeqCst),
-        "paused": state.pin_watch_paused.load(Ordering::SeqCst),
-        "lastPayload": state.pin_watch_last.lock().unwrap().clone(),
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1956,7 +1725,7 @@ fn quickmenu_open(app: AppHandle) -> Result<(), String> {
     }
     let (mx, my, mw, mh) = cursor_monitor_logical_rect(&app);
     let menu_w = 228.0_f64;
-    let menu_h = 370.0_f64;
+    let menu_h = 408.0_f64;
 
     // Position near the cursor (converted to logical coords) clamped inside the monitor
     let (mut px, mut py) = (mx + mw - menu_w - 24.0, my + mh - menu_h - 80.0);
@@ -2028,168 +1797,6 @@ fn trigger_screen_ask_now(app: AppHandle) {
 }
 
 // ---------------------------------------------------------------------------
-// Focus Timer, Local Reminders & Wall-Clock Alarm Clock
-// ---------------------------------------------------------------------------
-#[tauri::command]
-fn timer_list(state: State<'_, AppState>) -> Vec<serde_json::Value> {
-    let now_ts = Local::now().timestamp();
-    state
-        .active_timers
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            let rem = (t.ends_at_ts - now_ts).max(0);
-            serde_json::json!({
-                "id": t.id,
-                "kind": t.kind,
-                "label": t.label,
-                "durationSecs": t.duration_secs,
-                "remainingSecs": rem,
-            })
-        })
-        .collect()
-}
-
-#[tauri::command]
-fn timer_start(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    kind: String,
-    label: String,
-    duration_secs: u64,
-) -> Result<serde_json::Value, String> {
-    let secs = duration_secs.clamp(5, 24 * 3600);
-    let clean_kind = match kind.as_str() {
-        "focus" | "reminder" | "snooze" => kind,
-        _ => "reminder".to_string(),
-    };
-    let clean_label = if label.trim().is_empty() {
-        if clean_kind == "focus" {
-            "Focus Session".to_string()
-        } else {
-            "Reminder".to_string()
-        }
-    } else {
-        label.trim().chars().take(120).collect()
-    };
-    let now = Local::now();
-    let id = format!("tmr_{}", now.timestamp_millis());
-    let entry = ActiveTimer {
-        id: id.clone(),
-        kind: clean_kind.clone(),
-        label: clean_label.clone(),
-        duration_secs: secs,
-        ends_at_ts: now.timestamp() + secs as i64,
-    };
-    {
-        let mut timers = state.active_timers.lock().unwrap();
-        // Replace existing focus timer if starting a new focus session
-        if clean_kind == "focus" {
-            timers.retain(|t| t.kind != "focus");
-        }
-        timers.push(entry);
-    }
-    let payload = serde_json::json!({
-        "id": id,
-        "kind": clean_kind,
-        "label": clean_label,
-        "durationSecs": secs,
-        "remainingSecs": secs,
-    });
-    let _ = app.emit("desktop:timer-tick", &payload);
-    Ok(payload)
-}
-
-#[tauri::command]
-fn timer_cancel(app: AppHandle, state: State<'_, AppState>, id: Option<String>) {
-    let mut timers = state.active_timers.lock().unwrap();
-    if let Some(tid) = id.filter(|s| !s.is_empty()) {
-        timers.retain(|t| t.id != tid);
-    } else {
-        timers.clear();
-    }
-    let remaining_empty = timers.is_empty();
-    drop(timers);
-    if remaining_empty {
-        let _ = app.emit("desktop:timer-tick", serde_json::Value::Null);
-    }
-}
-
-#[tauri::command]
-fn alarm_list(state: State<'_, AppState>) -> Vec<AlarmEntry> {
-    state.settings.lock().unwrap().alarms.clone()
-}
-
-#[tauri::command]
-fn alarm_upsert(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    mut alarm: AlarmEntry,
-) -> Result<Vec<AlarmEntry>, String> {
-    if alarm.id.trim().is_empty() {
-        alarm.id = format!("alm_{}", Local::now().timestamp_millis());
-    }
-    alarm.hour = alarm.hour.min(23);
-    alarm.minute = alarm.minute.min(59);
-    alarm.label = alarm.label.trim().chars().take(80).collect();
-    if alarm.label.is_empty() {
-        alarm.label = "Alarm".to_string();
-    }
-    if !matches!(
-        alarm.repeat.as_str(),
-        "once" | "daily" | "weekdays" | "weekends"
-    ) {
-        alarm.repeat = "daily".to_string();
-    }
-    let mut cfg = state.settings.lock().unwrap();
-    if let Some(existing) = cfg.alarms.iter_mut().find(|a| a.id == alarm.id) {
-        *existing = alarm;
-    } else {
-        cfg.alarms.push(alarm);
-    }
-    cfg.alarms.sort_by_key(|a| (a.hour, a.minute));
-    let saved = state.store.save(&cfg).map_err(|e| e.to_string())?;
-    *cfg = saved.clone();
-    let list = cfg.alarms.clone();
-    drop(cfg);
-    let _ = app.emit("desktop:settings-updated", &saved);
-    Ok(list)
-}
-
-#[tauri::command]
-fn alarm_delete(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Vec<AlarmEntry>, String> {
-    let mut cfg = state.settings.lock().unwrap();
-    cfg.alarms.retain(|a| a.id != id);
-    let saved = state.store.save(&cfg).map_err(|e| e.to_string())?;
-    *cfg = saved.clone();
-    let list = cfg.alarms.clone();
-    drop(cfg);
-    let _ = app.emit("desktop:settings-updated", &saved);
-    Ok(list)
-}
-
-#[tauri::command]
-fn alarm_snooze(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    label: String,
-    minutes: u64,
-) -> Result<serde_json::Value, String> {
-    let mins = minutes.clamp(1, 60);
-    let clean = if label.trim().is_empty() {
-        "Snoozed Alarm".to_string()
-    } else {
-        format!("{} (Snoozed)", label.trim())
-    };
-    timer_start(app, state, "snooze".to_string(), clean, mins * 60)
-}
-
-// ---------------------------------------------------------------------------
 // Smart Clipboard Assistant (Alt+C)
 // ---------------------------------------------------------------------------
 async fn trigger_clipboard_ask_internal(app: &AppHandle) -> Result<(), String> {
@@ -2249,151 +1856,6 @@ fn mood_get_state(state: State<'_, AppState>) -> serde_json::Value {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Custom Alarm Sound, Local To-Do Checklist & Settings Backup / Restore
-// ---------------------------------------------------------------------------
-#[tauri::command]
-fn alarm_save_custom_sound(
-    state: State<'_, AppState>,
-    data_url: String,
-    file_name: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let path = custom_alarm_sound_path(&state.store);
-    let meta_path = path.with_file_name("custom_alarm_audio_name.txt");
-    let trimmed = data_url.trim();
-    if trimmed.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&meta_path);
-        return Ok(serde_json::json!({ "ok": true, "fileName": "" }));
-    }
-    if !trimmed.starts_with("data:audio/") {
-        return Err("Custom alarm ringtone must be an audio file (MP3, WAV, OGG).".to_string());
-    }
-    if trimmed.len() > 11 * 1024 * 1024 {
-        return Err("Custom alarm audio exceeds 8 MB limit.".to_string());
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, trimmed).map_err(|e| e.to_string())?;
-    let name = file_name
-        .unwrap_or_else(|| "custom_alarm".to_string())
-        .trim()
-        .chars()
-        .take(100)
-        .collect::<String>();
-    let _ = std::fs::write(&meta_path, &name);
-    Ok(serde_json::json!({ "ok": true, "fileName": name }))
-}
-
-#[tauri::command]
-fn alarm_load_custom_sound(state: State<'_, AppState>) -> serde_json::Value {
-    let path = custom_alarm_sound_path(&state.store);
-    let meta_path = path.with_file_name("custom_alarm_audio_name.txt");
-    let data_url = std::fs::read_to_string(&path).unwrap_or_default();
-    let file_name = std::fs::read_to_string(&meta_path).unwrap_or_default();
-    serde_json::json!({ "dataUrl": data_url, "fileName": file_name })
-}
-
-#[tauri::command]
-fn todo_list(state: State<'_, AppState>) -> Vec<TodoItem> {
-    load_todos(&state.store)
-}
-
-#[tauri::command]
-fn todo_add(state: State<'_, AppState>, text: String) -> Result<Vec<TodoItem>, String> {
-    let clean: String = text.trim().chars().take(180).collect();
-    if clean.is_empty() {
-        return Err("Task text cannot be empty.".to_string());
-    }
-    let mut items = load_todos(&state.store);
-    items.push(TodoItem {
-        id: format!("td_{}", Local::now().timestamp_millis()),
-        text: clean,
-        done: false,
-        created_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
-    });
-    save_todos(&state.store, &items)?;
-    Ok(items)
-}
-
-#[tauri::command]
-fn todo_toggle(state: State<'_, AppState>, id: String) -> Result<Vec<TodoItem>, String> {
-    let mut items = load_todos(&state.store);
-    let mut newly_done = false;
-    for item in &mut items {
-        if item.id == id {
-            item.done = !item.done;
-            newly_done = item.done;
-            break;
-        }
-    }
-    save_todos(&state.store, &items)?;
-    if newly_done {
-        let mut ms = state.mood_state.lock().unwrap();
-        ms.tasks_done_today = ms.tasks_done_today.saturating_add(1);
-        ms.mood_score = (ms.mood_score + 3).min(100);
-        save_mood_state(&state.store, &ms);
-    }
-    Ok(items)
-}
-
-#[tauri::command]
-fn todo_delete(state: State<'_, AppState>, id: String) -> Result<Vec<TodoItem>, String> {
-    let mut items = load_todos(&state.store);
-    items.retain(|i| i.id != id);
-    save_todos(&state.store, &items)?;
-    Ok(items)
-}
-
-#[tauri::command]
-fn todo_clear_done(state: State<'_, AppState>) -> Result<Vec<TodoItem>, String> {
-    let mut items = load_todos(&state.store);
-    items.retain(|i| !i.done);
-    save_todos(&state.store, &items)?;
-    Ok(items)
-}
-
-#[tauri::command]
-fn settings_export_backup(state: State<'_, AppState>) -> Result<String, String> {
-    let cfg = state.settings.lock().unwrap().clone();
-    let todos = load_todos(&state.store);
-    let bundle = serde_json::json!({
-        "format": "open-anime-assistant-desktop-backup",
-        "version": 1,
-        "exportedAt": Local::now().to_rfc3339(),
-        "settings": cfg,
-        "todos": todos,
-    });
-    serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn settings_import_backup(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    json_str: String,
-) -> Result<DesktopSettings, String> {
-    if json_str.len() > 2 * 1024 * 1024 {
-        return Err("Backup JSON exceeds 2 MB limit.".to_string());
-    }
-    let val: serde_json::Value =
-        serde_json::from_str(&json_str).map_err(|e| format!("Invalid backup JSON: {e}"))?;
-    let raw_settings = val.get("settings").cloned().unwrap_or(val.clone());
-    let parsed: DesktopSettings = serde_json::from_value(raw_settings)
-        .map_err(|e| format!("Invalid desktop settings structure: {e}"))?;
-    let saved = state.store.save(&parsed).map_err(|e| e.to_string())?;
-    *state.settings.lock().unwrap() = saved.clone();
-    if let Some(raw_todos) = val.get("todos") {
-        if let Ok(todos) = serde_json::from_value::<Vec<TodoItem>>(raw_todos.clone()) {
-            let _ = save_todos(&state.store, &todos);
-        }
-    }
-    sync_autostart_and_shortcuts(&app, &saved);
-    let _ = app.emit("desktop:settings-updated", &saved);
-    Ok(saved)
-}
-
 #[tauri::command]
 fn mood_record_event(state: State<'_, AppState>, kind: String) -> serde_json::Value {
     let today = Local::now().format("%Y-%m-%d").to_string();
@@ -2438,111 +1900,6 @@ fn wizard_complete(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
     drop(cfg);
     let _ = app.emit("desktop:settings-updated", &saved);
     Ok(())
-}
-
-#[tauri::command]
-fn snip_cancel(app: AppHandle, state: State<'_, AppState>) {
-    *state.frozen_snip.lock().unwrap() = None;
-    if let Some(win) = app.get_webview_window("snip") {
-        let _ = win.close();
-    }
-}
-
-#[tauri::command]
-async fn submit_region_translate(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    nx: f64,
-    ny: f64,
-    nw: f64,
-    nh: f64,
-) -> Result<serde_json::Value, String> {
-    if let Some(win) = app.get_webview_window("snip") {
-        let _ = win.close();
-    }
-    let full_url = state
-        .frozen_snip
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| "No frozen screenshot available.".to_string())?;
-
-    let mon = *state.snip_monitor_region.lock().unwrap();
-    if let Some(sub) = compute_physical_subregion(mon, nx, ny, nw, nh) {
-        *state.last_snip_region.lock().unwrap() = Some(sub);
-    }
-
-    let cropped = tokio::task::spawn_blocking(move || {
-        crop_data_url_region(&full_url, nx, ny, nw, nh, 1280)
-    })
-    .await
-    .map_err(|e| format!("Crop task failed: {e}"))??;
-
-    let cfg = state.settings.lock().unwrap().clone();
-    let api_key = state.store.load_api_key();
-    let base = cfg.connection.server_url.trim().trim_end_matches('/').to_string();
-    let target_lang = cfg.screen_read.translate_target_lang.clone();
-    let read_aloud = cfg.screen_read.translate_read_aloud;
-
-    let _ = ensure_bubble_window(&app, true);
-    let _ = app.emit(
-        "desktop:region-translating",
-        serde_json::json!({ "targetLang": target_lang }),
-    );
-
-    let accept_invalid = cfg.connection.accept_self_signed_tls
-        && is_local_server_url(&base);
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(accept_invalid)
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let mut req = client
-        .post(format!("{base}/api/translate/region"))
-        .json(&serde_json::json!({
-            "image_data_url": cropped.data_url,
-            "target_lang": target_lang,
-        }));
-    if !api_key.trim().is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Translation request failed: {e}"))?;
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let detail = resp.text().await.unwrap_or_default();
-        let err_msg = format!("Translation error ({code}): {detail}");
-        let _ = app.emit(
-            "desktop:region-translated",
-            serde_json::json!({ "ok": false, "error": err_msg }),
-        );
-        return Err(err_msg);
-    }
-
-    let payload: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid translation response: {e}"))?;
-
-    let _ = app.emit("desktop:region-translated", &payload);
-
-    if read_aloud {
-        if let Some(text) = payload.get("translated_text").and_then(|v| v.as_str()) {
-            let short: String = text.chars().take(160).collect();
-            if !short.trim().is_empty() {
-                let _ = app.emit(
-                    "desktop:speak-translation",
-                    serde_json::json!({ "text": short }),
-                );
-            }
-        }
-    }
-
-    Ok(payload)
 }
 
 fn spawn_background_scheduler(app: AppHandle) {
@@ -2592,8 +1949,8 @@ fn spawn_background_scheduler(app: AppHandle) {
                 continue;
             };
 
-            // 1. Timed Stealth expiry + optional Linux Meeting Auto-Hide (ONLY when armed)
-            let (stealth_active, meeting_watch) = {
+            // 1. Timed Stealth expiry + optional Linux Meeting Auto-Hide + Smart Fullscreen/DND Auto-Stealth
+            let (stealth_cfg, manual_stealth_active) = {
                 let cfg = state.settings.lock().unwrap().stealth.clone();
                 let mut stealth = state.stealth.lock().unwrap();
                 let expired = stealth.tick();
@@ -2607,13 +1964,13 @@ fn spawn_background_scheduler(app: AppHandle) {
                         }
                     }
                     let _ = app.emit("desktop:stealth-updated", &st);
-                    (false, false)
+                    (cfg, false)
                 } else {
-                    (stealth.is_active(), cfg.meeting_auto_hide)
+                    (cfg, stealth.is_active())
                 }
             };
 
-            if stealth_active && meeting_watch {
+            if manual_stealth_active && stealth_cfg.meeting_auto_hide {
                 let in_meeting = tokio::task::spawn_blocking(detect_active_meeting_or_screenshare)
                     .await
                     .unwrap_or(false);
@@ -2634,12 +1991,70 @@ fn spawn_background_scheduler(app: AppHandle) {
                 }
             }
 
-            // 2. Unified Scheduled Screen Read + Proactive Speaking (respects AFK & Stealth)
+            // 1b. Smart Fullscreen, Game & Meeting DND Auto-Stealth (runs even when manual Stealth is OFF)
+            {
+                let dnd_reason = if stealth_cfg.fullscreen_auto_stealth
+                    || !stealth_cfg.dnd_app_keywords.is_empty()
+                {
+                    let check_fs = stealth_cfg.fullscreen_auto_stealth;
+                    let kws = stealth_cfg.dnd_app_keywords.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if check_fs && is_active_window_fullscreen() {
+                            return Some("Fullscreen".to_string());
+                        }
+                        if !kws.is_empty() {
+                            let active = read_active_window();
+                            if let Some(matched) =
+                                matches_dnd_keywords(&active.title, &active.app_name, &kws)
+                            {
+                                return Some(format!("DND ({matched})"));
+                            }
+                        }
+                        None
+                    })
+                    .await
+                    .unwrap_or(None)
+                } else {
+                    None
+                };
+
+                let (changed, should_hide, should_show, st_snapshot) = {
+                    let mut stealth = state.stealth.lock().unwrap();
+                    let prev_active = stealth.auto_dnd_active;
+                    let prev_reason = stealth.auto_dnd_reason.clone();
+                    let prev_hidden = stealth.hidden_for_dnd;
+                    stealth.set_auto_dnd(dnd_reason.clone());
+                    let want_hide = stealth.auto_dnd_active && stealth_cfg.auto_hide_overlay_on_dnd;
+                    stealth.hidden_for_dnd = want_hide;
+                    let changed = prev_active != stealth.auto_dnd_active
+                        || prev_reason != stealth.auto_dnd_reason
+                        || prev_hidden != stealth.hidden_for_dnd;
+                    let should_hide = !prev_hidden && want_hide;
+                    let should_show = prev_hidden && !want_hide && !stealth.hidden_for_meeting;
+                    (changed, should_hide, should_show, stealth.status())
+                };
+                if should_hide {
+                    if let Some(w) = app.get_webview_window("overlay") {
+                        let _ = w.hide();
+                    }
+                } else if should_show && !*state.boss_hidden.lock().unwrap() {
+                    if let Some(w) = app.get_webview_window("overlay") {
+                        let _ = w.show();
+                    }
+                }
+                if changed {
+                    let _ = app.emit("desktop:stealth-updated", &st_snapshot);
+                }
+            }
+
+            let stealth_paused = state.stealth.lock().unwrap().is_effectively_paused();
+
+            // 2. Unified Scheduled Screen Read + Proactive Speaking (respects AFK & Stealth/DND)
             let (sr, afk_secs) = {
                 let cfg = state.settings.lock().unwrap();
                 (cfg.screen_read.clone(), cfg.companion.afk_sleep_secs)
             };
-            if (sr.cron_enabled || sr.proactive_comment) && !stealth_active {
+            if (sr.cron_enabled || sr.proactive_comment) && !stealth_paused {
                 let now = Local::now();
                 let last_run = *state.last_screen_run.lock().unwrap();
                 if is_screen_read_due(
@@ -2662,9 +2077,7 @@ fn spawn_background_scheduler(app: AppHandle) {
                         tracing::debug!(
                             "Skipping scheduled screen/proactive tick: user AFK ({idle_secs}s >= {afk_threshold}s)"
                         );
-                        continue;
-                    }
-
+                    } else {
                     *state.last_screen_run.lock().unwrap() = Some(now);
                     tracing::info!(
                         "Scheduled tick due (cron_enabled={}, proactive_comment={})",
@@ -2792,12 +2205,13 @@ fn spawn_background_scheduler(app: AppHandle) {
                             }),
                         );
                     }
+                    }
                 }
             }
             // 4. Phase 4 Break / Stretch Buddy (tracks continuous non-AFK active time)
             {
                 let cfg_break = state.settings.lock().unwrap().companion.break_reminder_minutes;
-                let stealth_on = state.stealth.lock().unwrap().is_active();
+                let stealth_on = state.stealth.lock().unwrap().is_effectively_paused();
                 if cfg_break > 0 && !stealth_on {
                     let idle_s = tokio::task::spawn_blocking(os_idle_seconds)
                         .await
@@ -2959,6 +2373,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let capture_screen = MenuItem::with_id(app, "capture_screen", "Capture Screen & Ask Hana", true, None::<&str>)?;
     let translate_region = MenuItem::with_id(app, "translate_region", "Snip & Translate Screen Region", true, None::<&str>)?;
     let pin_watch = MenuItem::with_id(app, "pin_watch", "Pin & Watch Live Subtitles", true, None::<&str>)?;
+    let live_audio = MenuItem::with_id(app, "live_audio", "Live Desktop Audio Subtitles", true, None::<&str>)?;
     let ask_clip = MenuItem::with_id(app, "ask_clipboard", "Ask / Translate Clipboard", true, None::<&str>)?;
     let open_studio = MenuItem::with_id(app, "open_studio", "Open Web App in Browser", true, None::<&str>)?;
     let toggle_walk = MenuItem::with_id(app, "toggle_walk", "Toggle Walk Mode", true, None::<&str>)?;
@@ -2976,6 +2391,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &capture_screen,
             &translate_region,
             &pin_watch,
+            &live_audio,
             &ask_clip,
             &open_studio,
             &toggle_walk,
@@ -3016,6 +2432,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 tauri::async_runtime::spawn(async move {
                     let _ = trigger_region_translate_internal_with_mode(&handle, "watch").await;
                 });
+            }
+            "live_audio" => {
+                let state = app.state::<AppState>();
+                let _ = toggle_live_audio_subtitles(app.clone(), state);
             }
             "ask_clipboard" => {
                 let handle = app.clone();
@@ -3090,6 +2510,7 @@ fn main() {
     walker.walk_enabled = settings.companion.walk_enabled;
     walker.walk_speed = settings.companion.walk_speed;
     walker.pause_on_hover = settings.companion.pause_on_hover;
+    walker.window_perch_enabled = settings.companion.window_perch_enabled;
 
     let mut bubble = BubbleState::default();
     bubble.auto_dismiss_secs = settings.bubble.auto_dismiss_secs;
@@ -3127,6 +2548,9 @@ fn main() {
             pin_watch_active: Arc::new(AtomicBool::new(false)),
             pin_watch_paused: Arc::new(AtomicBool::new(false)),
             pin_watch_last: Mutex::new(None),
+            audio_sub_gen: Arc::new(AtomicU64::new(0)),
+            audio_sub_active: Arc::new(AtomicBool::new(false)),
+            audio_sub_paused: Arc::new(AtomicBool::new(false)),
             ptt_active: Mutex::new(false),
             active_streak_secs: Mutex::new(0),
             active_timers: Mutex::new(Vec::new()),
@@ -3154,6 +2578,15 @@ fn main() {
             set_pin_watch_paused,
             stop_pin_watch,
             pin_watch_status,
+            start_live_audio_subtitles,
+            toggle_live_audio_subtitles,
+            set_live_audio_paused,
+            stop_live_audio_subtitles,
+            live_audio_status,
+            chat_history_load,
+            chat_history_save,
+            chat_history_clear,
+            os_list_window_rects,
             quickmenu_open,
             quickmenu_close,
             ptt_toggle_command,
@@ -3234,4 +2667,37 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Open Anime Assistant desktop app");
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn backup_import_never_hijacks_server_connection() {
+        let mut current = DesktopSettings::default();
+        current.connection.server_url = "http://127.0.0.1:12393".to_string();
+        current.connection.auto_start_backend = false;
+
+        let mut malicious = DesktopSettings::default();
+        malicious.connection.server_url = "https://attacker.example.com".to_string();
+        malicious.connection.auto_start_backend = true;
+        malicious.connection.accept_self_signed_tls = true;
+        malicious.mood.custom_morning = "Safe custom greeting".to_string();
+
+        let merged = timers_todos::merge_imported_settings_preserving_connection(&current, malicious);
+        assert_eq!(merged.connection.server_url, "http://127.0.0.1:12393");
+        assert!(!merged.connection.auto_start_backend);
+        assert!(!merged.connection.accept_self_signed_tls);
+        assert_eq!(merged.mood.custom_morning, "Safe custom greeting");
+    }
+
+    #[test]
+    fn data_url_validator_rejects_svg_html_and_bad_base64() {
+        let img_mimes = &["image/webp", "image/png", "image/gif", "image/jpeg"];
+        assert!(validate_base64_data_url("data:image/png;base64,aGVsbG8=", img_mimes).is_ok());
+        assert!(validate_base64_data_url("data:image/svg+xml;base64,PHN2Zz4=", img_mimes).is_err());
+        assert!(validate_base64_data_url("data:text/html;base64,PHNjcmlwdD4=", img_mimes).is_err());
+        assert!(validate_base64_data_url("data:image/png;base64,not valid base64!!!", img_mimes).is_err());
+    }
 }

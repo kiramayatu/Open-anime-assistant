@@ -61,6 +61,18 @@ pub fn locate_builtin_sprites_dir() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_dir())
 }
 
+pub fn is_safe_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+pub fn is_safe_regular_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 pub fn find_pose_file_in_dir(dir: &Path, slot: &str) -> Option<PathBuf> {
     let patterns = [
         format!("{slot}_animated.webp"),
@@ -71,7 +83,7 @@ pub fn find_pose_file_in_dir(dir: &Path, slot: &str) -> Option<PathBuf> {
     ];
     for name in patterns {
         let candidate = dir.join(&name);
-        if candidate.is_file() {
+        if is_safe_regular_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -80,6 +92,9 @@ pub fn find_pose_file_in_dir(dir: &Path, slot: &str) -> Option<PathBuf> {
 
 pub fn encode_sprite_data_url(path: &Path) -> Result<String, String> {
     use base64::Engine as _;
+    if !is_safe_regular_file(path) {
+        return Err("Refusing to read symlink or non-regular sprite file.".to_string());
+    }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() > 12 * 1024 * 1024 {
         return Err("Sprite image exceeds 12 MB limit.".to_string());
@@ -167,7 +182,7 @@ pub fn discover_sprite_packs(store: &SettingsStore) -> Vec<DiscoveredSpritePack>
             let mut subdirs: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
+                .filter(|p| is_safe_regular_dir(p))
                 .collect();
             subdirs.sort();
             for sub in subdirs {
@@ -352,6 +367,25 @@ mod tests {
         ]);
         assert!(zip.starts_with(b"PK\x03\x04"));
         assert!(zip.windows(4).any(|w| w == b"PK\x05\x06"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_pose_files() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("oa_sym_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("secret.txt");
+        std::fs::write(&target, b"secret").unwrap();
+        let link = tmp.join("idle.png");
+        symlink(&target, &link).unwrap();
+
+        assert!(!is_safe_regular_file(&link));
+        assert!(find_pose_file_in_dir(&tmp, "idle").is_none());
+        assert!(encode_sprite_data_url(&link).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

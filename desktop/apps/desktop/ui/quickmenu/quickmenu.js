@@ -2,10 +2,12 @@ const invoke = window.__TAURI__?.core?.invoke;
 
 const packsEl = document.getElementById("qm-packs");
 const lblWatch = document.getElementById("lbl-watch");
+const lblAudioSub = document.getElementById("lbl-audio-sub");
 const lblStealth = document.getElementById("lbl-stealth");
 const lblFocus = document.getElementById("lbl-focus");
 
 let watchActive = false;
+let audioSubActive = false;
 let stealthActive = false;
 let activeFocusId = "";
 
@@ -16,19 +18,24 @@ async function closeMenu() {
 async function init() {
   if (!invoke) return;
   try {
-    const [packs, watchSt, stealthSt, timers] = await Promise.all([
+    const [packs, watchSt, audioSt, stealthSt, timers] = await Promise.all([
       invoke("pet_list_sprite_packs").catch(() => []),
       invoke("pin_watch_status").catch(() => ({ active: false })),
+      invoke("live_audio_status").catch(() => ({ active: false })),
       invoke("stealth_status").catch(() => ({ active: false })),
       invoke("timer_list").catch(() => []),
     ]);
 
-    watchActive = Boolean(watchSt?.active);
+    audioSubActive = Boolean(audioSt?.active);
+    watchActive = Boolean(watchSt?.active) && watchSt?.mode !== "audio";
     stealthActive = Boolean(stealthSt?.active);
     const focusTmr = Array.isArray(timers) ? timers.find((t) => t.kind === "focus") : null;
     activeFocusId = focusTmr ? focusTmr.id : "";
     if (lblWatch) {
-      lblWatch.textContent = watchActive ? "Stop Live Subtitles" : "Pin & Watch Subtitles";
+      lblWatch.textContent = watchActive ? "Stop Screen Subtitles" : "Pin & Watch Subtitles";
+    }
+    if (lblAudioSub) {
+      lblAudioSub.textContent = audioSubActive ? "Stop Live Audio Subtitles" : "Live Audio Subtitles";
     }
     if (lblFocus) {
       lblFocus.textContent = activeFocusId ? "Stop Focus Timer" : "Start 25m Focus Timer";
@@ -74,6 +81,8 @@ document.querySelectorAll(".qm-item[data-act]").forEach((btn) => {
     else if (act === "watch") {
       if (watchActive) await invoke("stop_pin_watch").catch(() => {});
       else await invoke("start_pin_watch_region").catch(() => {});
+    } else if (act === "audio-sub") {
+      await invoke("toggle_live_audio_subtitles").catch(() => {});
     } else if (act === "clipboard") await invoke("ask_clipboard_now").catch(() => {});
     else if (act === "focus") {
       if (activeFocusId) await invoke("timer_cancel", { id: activeFocusId }).catch(() => {});

@@ -50,6 +50,9 @@ pub struct StealthStatus {
     pub session_kind: LinuxSessionKind,
     pub meeting_detected: bool,
     pub hidden_for_meeting: bool,
+    pub auto_dnd_active: bool,
+    pub auto_dnd_reason: Option<String>,
+    pub hidden_for_dnd: bool,
     pub hyprland_rule: String,
 }
 
@@ -59,6 +62,9 @@ pub struct StealthController {
     expires_at: Option<Instant>,
     pub meeting_detected: bool,
     pub hidden_for_meeting: bool,
+    pub auto_dnd_active: bool,
+    pub auto_dnd_reason: Option<String>,
+    pub hidden_for_dnd: bool,
 }
 
 impl StealthController {
@@ -68,6 +74,26 @@ impl StealthController {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// True if either manual Stealth Mode OR automatic Fullscreen/Meeting DND is active.
+    pub fn is_effectively_paused(&self) -> bool {
+        self.active || self.auto_dnd_active
+    }
+
+    /// Update automatic fullscreen/meeting DND state without clobbering manual stealth timers.
+    pub fn set_auto_dnd(&mut self, reason: Option<String>) {
+        match reason {
+            Some(r) => {
+                self.auto_dnd_active = true;
+                self.auto_dnd_reason = Some(r);
+            }
+            None => {
+                self.auto_dnd_active = false;
+                self.auto_dnd_reason = None;
+                self.hidden_for_dnd = false;
+            }
+        }
     }
 
     /// Arm Stealth Mode. `duration_minutes == 0` means stay armed until manually disarmed.
@@ -136,6 +162,9 @@ impl StealthController {
             session_kind,
             meeting_detected: self.meeting_detected,
             hidden_for_meeting: self.hidden_for_meeting,
+            auto_dnd_active: self.auto_dnd_active,
+            auto_dnd_reason: self.auto_dnd_reason.clone(),
+            hidden_for_dnd: self.hidden_for_dnd,
             hyprland_rule: HYPRLAND_NOSCREENSHARE_RULE.to_string(),
         }
     }
@@ -230,6 +259,24 @@ mod tests {
         assert!(!ctrl.tick());
         ctrl.disarm();
         assert!(!ctrl.is_active());
+    }
+
+    #[test]
+    fn auto_dnd_pauses_proactivity_without_clobbering_manual_stealth() {
+        let mut ctrl = StealthController::new();
+        assert!(!ctrl.is_effectively_paused());
+
+        ctrl.set_auto_dnd(Some("Fullscreen".to_string()));
+        assert!(!ctrl.is_active());
+        assert!(ctrl.is_effectively_paused());
+        assert_eq!(ctrl.auto_dnd_reason.as_deref(), Some("Fullscreen"));
+
+        ctrl.arm(15);
+        ctrl.set_auto_dnd(None);
+        // Manual stealth must remain active after leaving fullscreen
+        assert!(ctrl.is_active());
+        assert!(ctrl.is_effectively_paused());
+        assert!(!ctrl.auto_dnd_active);
     }
 }
 

@@ -151,6 +151,7 @@ body[data-theme="dark"] .bubble-messages {
 }
 
 .msg {
+  position: relative;
   padding: 6px 9px;
   border-radius: 10px;
   word-wrap: break-word;
@@ -163,10 +164,73 @@ body[data-theme="dark"] .bubble-messages {
 }
 .msg.assistant {
   align-self: flex-start;
+  max-width: 94%;
 }
 .msg.system {
   font-size: 12px;
   opacity: 0.75;
+}
+.msg-body {
+  white-space: pre-wrap;
+  word-wrap: break-word;
+}
+.msg-tools {
+  display: flex;
+  gap: 4px;
+  margin-top: 4px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+.msg:hover .msg-tools,
+.msg:focus-within .msg-tools {
+  opacity: 1;
+}
+.msg-tool-btn {
+  border: 1px solid rgba(155, 44, 126, 0.24);
+  background: rgba(255, 255, 255, 0.78);
+  color: inherit;
+  border-radius: 6px;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.msg-tool-btn:hover {
+  background: rgba(236, 132, 198, 0.24);
+}
+body[data-theme="dark"] .msg-tool-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.slash-hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 9px;
+  border: 1px solid rgba(236, 132, 198, 0.35);
+  background: rgba(255, 255, 255, 0.88);
+  font-size: 11px;
+}
+.slash-hints.hidden {
+  display: none;
+}
+body[data-theme="dark"] .slash-hints {
+  background: rgba(20, 20, 32, 0.94);
+  border-color: rgba(186, 120, 255, 0.32);
+}
+.slash-chip {
+  border: 1px solid rgba(155, 44, 126, 0.28);
+  background: rgba(236, 132, 198, 0.12);
+  color: inherit;
+  border-radius: 6px;
+  padding: 2px 7px;
+  cursor: pointer;
+  font-size: 11px;
+}
+.slash-chip:hover {
+  background: rgba(236, 132, 198, 0.28);
 }
 
 .bubble-input-row {

@@ -1,3 +1,4 @@
+pub mod audio_loopback;
 pub mod backend;
 pub mod clipboard;
 pub mod foreground;

@@ -91,6 +91,8 @@ pub struct CompanionSettings {
     pub break_reminder_minutes: u32,
     #[serde(default)]
     pub sprite_pack_personas: std::collections::HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub window_perch_enabled: bool,
 }
 
 impl Default for CompanionSettings {
@@ -111,6 +113,7 @@ impl Default for CompanionSettings {
             music_notes_enabled: true,
             break_reminder_minutes: 0,
             sprite_pack_personas: std::collections::HashMap::new(),
+            window_perch_enabled: true,
         }
     }
 }
@@ -122,6 +125,8 @@ pub struct BubbleSettings {
     pub font_size: u16,
     pub auto_open_on_reminder: bool,
     pub auto_dismiss_secs: u32,
+    #[serde(default = "default_true")]
+    pub persist_history: bool,
 }
 
 impl Default for BubbleSettings {
@@ -131,6 +136,7 @@ impl Default for BubbleSettings {
             font_size: 13,
             auto_open_on_reminder: true,
             auto_dismiss_secs: 0,
+            persist_history: true,
         }
     }
 }
@@ -305,12 +311,29 @@ impl Default for ScreenReadSettings {
     }
 }
 
+fn default_dnd_app_keywords() -> Vec<String> {
+    vec![
+        "zoom".to_string(),
+        "teams".to_string(),
+        "webex".to_string(),
+        "obs".to_string(),
+        "discord".to_string(),
+        "meet.google.com".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StealthSettings {
     pub enabled: bool,
     pub duration_minutes: u32,
     pub meeting_auto_hide: bool,
+    #[serde(default = "default_true")]
+    pub fullscreen_auto_stealth: bool,
+    #[serde(default)]
+    pub auto_hide_overlay_on_dnd: bool,
+    #[serde(default = "default_dnd_app_keywords")]
+    pub dnd_app_keywords: Vec<String>,
 }
 
 impl Default for StealthSettings {
@@ -319,6 +342,9 @@ impl Default for StealthSettings {
             enabled: false,
             duration_minutes: 30,
             meeting_auto_hide: false,
+            fullscreen_auto_stealth: true,
+            auto_hide_overlay_on_dnd: false,
+            dnd_app_keywords: default_dnd_app_keywords(),
         }
     }
 }
@@ -388,7 +414,46 @@ impl DesktopSettings {
         ) {
             self.mood.preset = default_mood_preset();
         }
+        self.mood.custom_morning = truncate_chars(self.mood.custom_morning.trim(), 300);
+        self.mood.custom_afternoon = truncate_chars(self.mood.custom_afternoon.trim(), 300);
+        self.mood.custom_evening = truncate_chars(self.mood.custom_evening.trim(), 300);
+        self.mood.custom_night = truncate_chars(self.mood.custom_night.trim(), 300);
+        self.mood.custom_focus_done_line =
+            truncate_chars(self.mood.custom_focus_done_line.trim(), 300);
+        self.mood.custom_alarm_line = truncate_chars(self.mood.custom_alarm_line.trim(), 300);
+        self.mood.custom_headpat_lines = self
+            .mood
+            .custom_headpat_lines
+            .iter()
+            .map(|l| truncate_chars(l.trim(), 300))
+            .filter(|l| !l.is_empty())
+            .take(32)
+            .collect();
+
+        if self.companion.sprite_pack_personas.len() > 64 {
+            let mut entries: Vec<(String, String)> = self
+                .companion
+                .sprite_pack_personas
+                .drain()
+                .map(|(k, v)| (truncate_chars(k.trim(), 120), truncate_chars(v.trim(), 120)))
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.truncate(64);
+            self.companion.sprite_pack_personas = entries.into_iter().collect();
+        } else {
+            self.companion.sprite_pack_personas = self
+                .companion
+                .sprite_pack_personas
+                .drain()
+                .map(|(k, v)| (truncate_chars(k.trim(), 120), truncate_chars(v.trim(), 120)))
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .collect();
+        }
+
+        self.alarms.truncate(64);
         for alarm in &mut self.alarms {
+            alarm.id = truncate_chars(alarm.id.trim(), 64);
             alarm.hour = alarm.hour.min(23);
             alarm.minute = alarm.minute.min(59);
             if !matches!(
@@ -403,8 +468,11 @@ impl DesktopSettings {
             ) {
                 alarm.chime_style = default_chime_style();
             }
-            if alarm.label.trim().is_empty() {
+            let trimmed_label = alarm.label.trim();
+            if trimmed_label.is_empty() {
                 alarm.label = "Alarm".to_string();
+            } else {
+                alarm.label = truncate_chars(trimmed_label, 80);
             }
         }
         self.voice.vad_threshold = self.voice.vad_threshold.clamp(0.005, 0.15);
@@ -413,12 +481,24 @@ impl DesktopSettings {
             .voice
             .wake_words
             .iter()
-            .map(|w| w.trim().to_string())
+            .map(|w| truncate_chars(w.trim(), 64))
             .filter(|w| !w.is_empty())
             .take(12)
             .collect();
         self.stealth.duration_minutes = self.stealth.duration_minutes.min(480);
+        self.stealth.dnd_app_keywords = self
+            .stealth
+            .dnd_app_keywords
+            .iter()
+            .map(|k| truncate_chars(k.trim(), 64))
+            .filter(|k| !k.is_empty())
+            .take(32)
+            .collect();
     }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 /// Manages `desktop.json` and the restricted `.api_key` file inside a config directory.
@@ -546,6 +626,43 @@ mod tests {
         assert_eq!(store.load_api_key(), "olv_secret_key_123");
         store.save_api_key("").expect("clear key");
         assert_eq!(store.load_api_key(), "");
+    }
+
+    #[test]
+    fn sanitize_caps_alarms_and_mood_strings() {
+        let mut cfg = DesktopSettings::default();
+        for i in 0..100 {
+            cfg.alarms.push(AlarmEntry {
+                id: format!("alarm_{i}"),
+                label: "x".repeat(200),
+                hour: 25,
+                minute: 75,
+                repeat: "daily".to_string(),
+                enabled: true,
+                play_chime: true,
+                chime_style: "music_box".to_string(),
+                speak_wakeup: true,
+                last_fired_date: None,
+            });
+        }
+        cfg.mood.custom_morning = "m".repeat(500);
+        cfg.mood.custom_headpat_lines = (0..50).map(|_| "h".repeat(400)).collect();
+        for i in 0..80 {
+            cfg.companion
+                .sprite_pack_personas
+                .insert(format!("pack_{i}"), "persona.yaml".to_string());
+        }
+
+        cfg.sanitize();
+
+        assert_eq!(cfg.alarms.len(), 64);
+        assert_eq!(cfg.alarms[0].label.chars().count(), 80);
+        assert_eq!(cfg.alarms[0].hour, 23);
+        assert_eq!(cfg.alarms[0].minute, 59);
+        assert_eq!(cfg.mood.custom_morning.chars().count(), 300);
+        assert_eq!(cfg.mood.custom_headpat_lines.len(), 32);
+        assert_eq!(cfg.mood.custom_headpat_lines[0].chars().count(), 300);
+        assert_eq!(cfg.companion.sprite_pack_personas.len(), 64);
     }
 }
 
