@@ -312,21 +312,48 @@ def run(console_log_level: str, args=None):
         logger.error(f"Failed to initialize server context: {e}")
         sys.exit(1)  # Exit if initialization fails
 
+    # Redact api_key query parameters from Uvicorn access/error logs so secrets never hit log files
+    import logging
+    import re as _re
+
+    class _ApiKeyRedactFilter(logging.Filter):
+        _PATTERN = _re.compile(r"(api_key=)[^&\s\"']+", _re.IGNORECASE)
+
+        def filter(self, record: logging.LogRecord) -> bool:
+            if isinstance(record.msg, str):
+                record.msg = self._PATTERN.sub(r"\1***", record.msg)
+            if record.args:
+                if isinstance(record.args, tuple):
+                    record.args = tuple(
+                        self._PATTERN.sub(r"\1***", a) if isinstance(a, str) else a
+                        for a in record.args
+                    )
+                elif isinstance(record.args, dict):
+                    record.args = {
+                        k: (self._PATTERN.sub(r"\1***", v) if isinstance(v, str) else v)
+                        for k, v in record.args.items()
+                    }
+            return True
+
+    _redact_filter = _ApiKeyRedactFilter()
+    for _log_name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+        logging.getLogger(_log_name).addFilter(_redact_filter)
+
     # Run the Uvicorn server
     scheme = "https" if use_https else "http"
-    api_key_q = (
-        f"/?api_key={server_config.api_key}"
+    api_key_frag = (
+        f"/#api_key={server_config.api_key}"
         if getattr(server_config, "api_key", None)
         else ""
     )
     logger.info(f"Starting server on {scheme}://{bind_host}:{bind_port}")
     logger.info(
-        f"Local Web UI (with API Key): {scheme}://127.0.0.1:{bind_port}{api_key_q}"
+        f"Local Web UI (with API Key): {scheme}://127.0.0.1:{bind_port}{api_key_frag}"
     )
     if bind_host == "0.0.0.0":
         for lip in _detect_local_ips():
             logger.info(
-                f"LAN / Mobile URL (with API Key): {scheme}://{lip}:{bind_port}{api_key_q}"
+                f"LAN / Mobile URL (with API Key): {scheme}://{lip}:{bind_port}{api_key_frag}"
             )
 
     # Security: Only trust X-Forwarded-For / X-Forwarded-Proto headers from loopback/Docker/Cloudflare

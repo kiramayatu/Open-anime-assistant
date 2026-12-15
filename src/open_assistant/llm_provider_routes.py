@@ -70,10 +70,20 @@ class LLMProviderUpdate(BaseModel):
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str | None) -> str | None:
-        # The canonical URL validation is performed again by LLMProvider when the
-        # store validates the merged record. Keeping this field validator light
-        # lets us preserve the distinction between omitted and explicit null.
-        return value
+        if value is None or not value.strip():
+            return value
+        from .utils.net_safety import validate_outbound_url
+
+        return validate_outbound_url(value, allow_local=True)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_probe_base_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return value
+        from .utils.net_safety import validate_outbound_url
+
+        return validate_outbound_url(value, allow_local=True)
 
     @field_validator("settings")
     @classmethod
@@ -110,6 +120,15 @@ class LLMProviderProbeRequest(BaseModel):
             return None
         value = value.strip()
         return value or None
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_probe_base_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return value
+        from .utils.net_safety import validate_outbound_url
+
+        return validate_outbound_url(value, allow_local=True)
 
     @field_validator("settings")
     @classmethod

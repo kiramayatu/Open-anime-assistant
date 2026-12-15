@@ -115,6 +115,14 @@ def init_mcp_routes(
     @router.post("/api/mcp/servers", dependencies=[Depends(verify_api_key)])
     async def create_mcp_server(request: Request, background_tasks: BackgroundTasks):
         body = await _read_json_object(request)
+        raw_url = body.get("url")
+        if raw_url:
+            from .utils.net_safety import validate_outbound_url
+
+            try:
+                raw_url = validate_outbound_url(str(raw_url), allow_local=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
         try:
             with _open_store() as store:
                 srv = store.create_server(
@@ -123,7 +131,7 @@ def init_mcp_routes(
                     enabled=bool(body.get("enabled", True)),
                     command=str(body.get("command") or ""),
                     args=body.get("args") or [],
-                    url=body.get("url"),
+                    url=raw_url,
                     env=body.get("env"),
                     headers=body.get("headers"),
                     cwd=body.get("cwd"),
@@ -143,6 +151,13 @@ def init_mcp_routes(
         server_id: str, request: Request, background_tasks: BackgroundTasks
     ):
         body = await _read_json_object(request)
+        if "url" in body and body["url"]:
+            from .utils.net_safety import validate_outbound_url
+
+            try:
+                body["url"] = validate_outbound_url(str(body["url"]), allow_local=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
         try:
             with _open_store() as store:
                 srv = store.update_server(

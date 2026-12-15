@@ -146,6 +146,38 @@ def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
         raw = await request.body()
         if not raw or not raw.strip():
             raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
+        # Optional HMAC-SHA256 + timestamp replay verification when OLV_WEBHOOK_SECRET is configured
+        webhook_secret = os.environ.get("OLV_WEBHOOK_SECRET", "").strip()
+        if webhook_secret:
+            import hashlib as _hashlib
+            import hmac as _hmac
+
+            ts_header = (request.headers.get("X-Timestamp") or "").strip()
+            sig_header = (request.headers.get("X-Signature-256") or "").strip()
+            try:
+                ts_val = float(ts_header)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Missing or invalid X-Timestamp header for signed webhook.",
+                )
+            if abs(_time.time() - ts_val) > 300.0:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Webhook timestamp outside allowed 5-minute replay window.",
+                )
+            signed_payload = f"{ts_header}.".encode("utf-8") + raw
+            expected_sig = "sha256=" + _hmac.new(
+                webhook_secret.encode("utf-8"), signed_payload, _hashlib.sha256
+            ).hexdigest()
+            if not sig_header or not secrets.compare_digest(sig_header, expected_sig):
+                logger.warning("[SECURITY] Rejected /api/proactive/speak with invalid HMAC signature")
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid X-Signature-256 webhook signature.",
+                )
+
         try:
             body = await request.json()
         except Exception:
@@ -180,6 +212,65 @@ def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
         """List reminders queued while no client session was connected."""
         items = ws_handler.get_pending_reminders()
         return {"pending": items, "count": len(items)}
+
+    @router.get("/healthz")
+    async def healthz():
+        """Minimal unauthenticated liveness check (no version, host, or secret details)."""
+        return {"status": "ok"}
+
+    @router.get("/api/diagnostics/metrics", dependencies=[Depends(_verify_proactive_api_key)])
+    async def security_diagnostics_metrics():
+        """Return lightweight runtime security & connection counters for homelab monitoring."""
+        from .utils.rate_limit import get_security_metrics
+
+        return {
+            "ok": True,
+            "active_ws_clients": len(ws_handler.client_connections),
+            "pending_reminders": len(ws_handler.get_pending_reminders()),
+            **get_security_metrics(),
+        }
+
+    @router.post("/api/security/rotate-key", dependencies=[Depends(_verify_proactive_api_key)])
+    async def rotate_server_api_key(request: Request):
+        """Rotate the server API key (loopback-only) and persist it to conf.yaml if present."""
+        client_host = (request.client.host if request.client else "") or ""
+        if client_host not in {"127.0.0.1", "::1", "localhost"}:
+            logger.warning(f"[SECURITY] Blocked non-loopback key rotation attempt from {client_host}")
+            raise HTTPException(
+                status_code=403,
+                detail="API key rotation is only allowed from localhost.",
+            )
+
+        new_key = f"olv_{secrets.token_urlsafe(32)}"
+        default_context_cache.system_config.api_key = new_key
+
+        conf_path = Path("conf.yaml")
+        persisted = False
+        if conf_path.is_file():
+            try:
+                import yaml
+
+                raw_cfg = yaml.safe_load(conf_path.read_text(encoding="utf-8")) or {}
+                if isinstance(raw_cfg, dict):
+                    sys_cfg = raw_cfg.setdefault("system_config", {})
+                    if isinstance(sys_cfg, dict):
+                        sys_cfg["api_key"] = new_key
+                        tmp_path = conf_path.with_suffix(".yaml.tmp")
+                        tmp_path.write_text(
+                            yaml.safe_dump(raw_cfg, sort_keys=False, allow_unicode=True),
+                            encoding="utf-8",
+                        )
+                        try:
+                            os.chmod(tmp_path, 0o600)
+                        except OSError:
+                            pass
+                        os.replace(tmp_path, conf_path)
+                        persisted = True
+            except Exception as exc:
+                logger.warning(f"[SECURITY] Rotated in-memory API key, but failed to persist conf.yaml: {exc}")
+
+        logger.warning("[SECURITY] Server API key rotated successfully via /api/security/rotate-key")
+        return {"ok": True, "api_key": new_key, "persisted": persisted}
 
     desktop_mode_state: dict[str, str] = {"mode": "live"}
     DESKTOP_RELEASE_URL = "https://github.com/kiramayatu/Open-anime-assistant/releases/latest"

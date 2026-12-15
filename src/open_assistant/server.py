@@ -157,20 +157,30 @@ class WebSocketServer:
             if o.strip()
         ]
         allowed_origins = list(dict.fromkeys(configured_origins + env_origins))
-        # Allow loopback, private LAN (192.168.x.x, 10.x.x.x, 172.16-31.x.x), and Tailscale (100.64-127.x.x)
-        # over http/https unless wildcard '*' is explicitly configured.
-        lan_origin_regex = (
-            None
-            if "*" in allowed_origins
-            else r"^https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(:\d+)?$"
-        )
+        # Default to loopback-only CORS; opt-in private LAN/Tailscale regex via OLV_ALLOW_LAN_ORIGINS=1
+        # (or specify exact remote origins in OLV_ALLOWED_ORIGINS, e.g. https://hana.tailnet.ts.net).
+        allow_lan = os.environ.get("OLV_ALLOW_LAN_ORIGINS", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if "*" in allowed_origins:
+            origin_regex = None
+        elif allow_lan:
+            origin_regex = r"^https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(:\d+)?$"
+        else:
+            origin_regex = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
+
+        from .utils.rate_limit import RateLimitMiddleware
+
+        self.app.add_middleware(RateLimitMiddleware)
         self.app.add_middleware(
             CORSMiddleware,
             allow_origins=allowed_origins,
-            allow_origin_regex=lan_origin_regex,
+            allow_origin_regex=origin_regex,
             allow_credentials="*" not in allowed_origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-Signature-256", "X-Timestamp"],
         )
 
         # Include routes, passing the context instance

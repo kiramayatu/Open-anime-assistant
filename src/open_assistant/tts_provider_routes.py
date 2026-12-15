@@ -64,6 +64,15 @@ class TTSProviderUpdate(BaseModel):
         value = value.strip()
         return value or None
 
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return value
+        from .utils.net_safety import validate_outbound_url
+
+        return validate_outbound_url(value, allow_local=True)
+
     @field_validator("settings")
     @classmethod
     def validate_settings_size(
@@ -98,6 +107,15 @@ class TTSProviderProbeRequest(BaseModel):
             return None
         value = value.strip()
         return value or None
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return value
+        from .utils.net_safety import validate_outbound_url
+
+        return validate_outbound_url(value, allow_local=True)
 
     @field_validator("settings")
     @classmethod
