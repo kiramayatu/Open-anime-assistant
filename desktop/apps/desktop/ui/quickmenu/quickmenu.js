@@ -90,6 +90,7 @@ document.querySelectorAll(".qm-item[data-act]").forEach((btn) => {
     } else if (act === "ptt") await invoke("ptt_toggle_command").catch(() => {});
     else if (act === "screen") await invoke("trigger_screen_ask_now").catch(() => {});
     else if (act === "walk") await invoke("pet_toggle_walk").catch(() => {});
+    else if (act === "studio") await invoke("studio_open").catch(() => {});
     else if (act === "stealth") {
       if (stealthActive) await invoke("stealth_disarm").catch(() => {});
       else await invoke("stealth_arm", { durationMinutes: 30 }).catch(() => {});

@@ -5,6 +5,7 @@ from typing import Dict, Any, List, Callable, Optional
 from types import SimpleNamespace
 from loguru import logger
 from datetime import timedelta
+import inspect
 import json
 
 import httpx
@@ -16,6 +17,18 @@ from mcp.client.sse import sse_client
 from .server_registry import ServerRegistry
 
 DEFAULT_TIMEOUT = timedelta(seconds=30)
+
+
+def _client_session_timeout(timeout: timedelta) -> float | timedelta:
+    """Return `float` seconds for mcp >=2.0 or `timedelta` for legacy mcp 1.x."""
+    try:
+        param = inspect.signature(ClientSession.__init__).parameters.get("read_timeout_seconds")
+        ann = str(param.annotation) if param is not None else ""
+        if "timedelta" in ann and "float" not in ann:
+            return timeout
+    except Exception:
+        pass
+    return float(timeout.total_seconds())
 
 
 class _StreamableHTTPClientSession:
@@ -198,7 +211,11 @@ class MCPClient:
                 )
                 read, write = sse_transport
                 session = await self.exit_stack.enter_async_context(
-                    ClientSession(read, write, read_timeout_seconds=timeout)
+                    ClientSession(
+                        read,
+                        write,
+                        read_timeout_seconds=_client_session_timeout(timeout),
+                    )
                 )
                 await session.initialize()
             elif transport == "streamable_http":
@@ -223,7 +240,11 @@ class MCPClient:
                 )
                 read, write = stdio_transport
                 session = await self.exit_stack.enter_async_context(
-                    ClientSession(read, write, read_timeout_seconds=timeout)
+                    ClientSession(
+                        read,
+                        write,
+                        read_timeout_seconds=_client_session_timeout(timeout),
+                    )
                 )
                 await session.initialize()
 

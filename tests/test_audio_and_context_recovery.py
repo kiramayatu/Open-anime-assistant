@@ -4,6 +4,7 @@ import unittest
 import wave
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -15,7 +16,7 @@ from open_assistant.agent.stateless_llm.openai_compatible_llm import (
     _strip_historical_images,
     _strip_prompt_tool_schemas,
 )
-from open_assistant.routes import init_webtool_routes
+from open_assistant.routes import init_client_ws_route, init_webtool_routes
 
 
 def _make_wav_b64(samples: np.ndarray, sample_rate: int = 16000) -> str:
@@ -45,6 +46,7 @@ class TestAudioSubtitleAndOllamaRecovery(unittest.IsolatedAsyncioTestCase):
             agent_engine=SimpleNamespace(_llm=_FakeLLM()),
         )
         app = FastAPI()
+        app.include_router(init_client_ws_route(ctx))
         app.include_router(init_webtool_routes(ctx))
         return TestClient(app)
 
@@ -119,6 +121,41 @@ class TestAudioSubtitleAndOllamaRecovery(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp.status_code, 400)
 
+    def test_desktop_companion_mode_endpoints_require_auth_and_validate_mode(self):
+        client = self._build_test_client("ok", "ok")
+        r_unauth = client.get("/api/desktop/companion/status")
+        self.assertEqual(r_unauth.status_code, 401)
+
+        r_status = client.get(
+            "/api/desktop/companion/status",
+            headers={"Authorization": "Bearer test_secret_key"},
+        )
+        self.assertEqual(r_status.status_code, 200)
+        self.assertEqual(r_status.json()["mode"], "live")
+
+        r_bad = client.post(
+            "/api/desktop/companion/mode",
+            headers={"Authorization": "Bearer test_secret_key"},
+            json={"mode": "invalid"},
+        )
+        self.assertEqual(r_bad.status_code, 422)
+
+        r_desktop = client.post(
+            "/api/desktop/companion/mode",
+            headers={"Authorization": "Bearer test_secret_key"},
+            json={"mode": "desktop"},
+        )
+        self.assertEqual(r_desktop.status_code, 200)
+        self.assertEqual(r_desktop.json()["mode"], "desktop")
+
+        r_live = client.post(
+            "/api/desktop/companion/mode",
+            headers={"Authorization": "Bearer test_secret_key"},
+            json={"mode": "live"},
+        )
+        self.assertEqual(r_live.status_code, 200)
+        self.assertEqual(r_live.json()["mode"], "live")
+
     def test_strip_historical_images_keeps_only_latest_turn(self):
         msgs = [
             {
@@ -183,7 +220,7 @@ class TestAudioSubtitleAndOllamaRecovery(unittest.IsolatedAsyncioTestCase):
             if len(calls) < 3:
                 raise APIError(
                     "request (4449 tokens) exceeds the available context size (4096 tokens): exceed_context_size_error",
-                    request=None,
+                    request=httpx.Request("POST", "http://127.0.0.1:11434/v1/chat/completions"),
                     body=None,
                 )
             return _FakeStream("Recovered!")

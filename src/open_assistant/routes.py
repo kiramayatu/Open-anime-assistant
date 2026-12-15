@@ -181,6 +181,190 @@ def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
         items = ws_handler.get_pending_reminders()
         return {"pending": items, "count": len(items)}
 
+    desktop_mode_state: dict[str, str] = {"mode": "live"}
+    DESKTOP_RELEASE_URL = "https://github.com/kiramayatu/Open-anime-assistant/releases/latest"
+
+    def _resolve_project_dir() -> Path:
+        cwd = Path.cwd().resolve()
+        if (cwd / "desktop").is_dir() or (cwd / "run_server.py").is_file():
+            return cwd
+        return Path(__file__).resolve().parents[2]
+
+    def _find_desktop_companion_binary() -> str | None:
+        import shutil
+        import sys
+
+        project_dir = _resolve_project_dir()
+        repo_root = Path(__file__).resolve().parents[2]
+        roots = [project_dir] if project_dir == repo_root else [project_dir, repo_root]
+        candidates: list[Path] = []
+        if sys.platform.startswith("win"):
+            for root in roots:
+                candidates.extend([
+                    root / "desktop" / "target" / "release" / "open-anime-assistant-desktop.exe",
+                    root / "desktop" / "target" / "debug" / "open-anime-assistant-desktop.exe",
+                ])
+            which_hit = shutil.which("open-anime-assistant-desktop.exe") or shutil.which(
+                "open-anime-assistant-desktop"
+            )
+        else:
+            for root in roots:
+                candidates.extend([
+                    root / "desktop" / "target" / "release" / "open-anime-assistant-desktop",
+                    root / "desktop" / "target" / "debug" / "open-anime-assistant-desktop",
+                ])
+            candidates.extend([
+                Path("/usr/bin/open-anime-assistant-desktop"),
+                Path("/usr/local/bin/open-anime-assistant-desktop"),
+            ])
+            which_hit = shutil.which("open-anime-assistant-desktop")
+        for c in candidates:
+            if c.is_file() and os.access(c, os.X_OK):
+                return str(c)
+        return which_hit
+
+    def _is_desktop_companion_running() -> bool:
+        import subprocess
+        import sys
+
+        try:
+            if sys.platform.startswith("win"):
+                out = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq open-anime-assistant-desktop.exe"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                return "open-anime-assistant-desktop.exe" in (out.stdout or "").lower()
+            if sys.platform.startswith("linux"):
+                # Inspect /proc/<pid>/exe directly for exact executable basename match
+                # (avoids `pgrep -f` false positives and Linux 15-char comm truncation).
+                proc_root = Path("/proc")
+                if proc_root.is_dir():
+                    for entry in proc_root.iterdir():
+                        if not entry.name.isdigit():
+                            continue
+                        try:
+                            target = os.readlink(entry / "exe")
+                            exe_name = os.path.basename(target.split(" ", 1)[0])
+                            if exe_name == "open-anime-assistant-desktop":
+                                return True
+                        except OSError:
+                            continue
+                    return False
+            out = subprocess.run(
+                ["pgrep", "-x", "open-anime-assistant-desktop"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return out.returncode == 0 and bool((out.stdout or "").strip())
+        except Exception:
+            return False
+
+    async def _broadcast_desktop_mode(mode: str) -> int:
+        payload = {"type": "desktop-mode-switch", "mode": mode}
+        delivered = 0
+        for _, ws in list(ws_handler.client_connections.items()):
+            try:
+                await ws.send_json(payload)
+                delivered += 1
+            except Exception:
+                pass
+        return delivered
+
+    @router.get("/api/desktop/companion/status", dependencies=[Depends(_verify_proactive_api_key)])
+    async def desktop_companion_status():
+        """Return whether the Rust Desktop Companion is installed/running and the active UI mode."""
+        binary = _find_desktop_companion_binary()
+        running = await asyncio.to_thread(_is_desktop_companion_running)
+        return {
+            "ok": True,
+            "mode": desktop_mode_state["mode"],
+            "installed": bool(binary),
+            "running": running,
+            "download_url": DESKTOP_RELEASE_URL,
+        }
+
+    @router.post("/api/desktop/companion/mode", dependencies=[Depends(_verify_proactive_api_key)])
+    async def desktop_companion_set_mode(request: Request):
+        """Switch synchronized mode between Web Studio ('live') and Desktop Companion ('desktop')."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        mode = str((body or {}).get("mode", "live")).strip().lower()
+        if mode not in {"live", "desktop"}:
+            raise HTTPException(status_code=422, detail="'mode' must be 'live' or 'desktop'")
+        desktop_mode_state["mode"] = mode
+        delivered = await _broadcast_desktop_mode(mode)
+        return {"ok": True, "mode": mode, "notified": delivered}
+
+    @router.post("/api/desktop/companion/launch", dependencies=[Depends(_verify_proactive_api_key)])
+    async def desktop_companion_launch(request: Request):
+        """Switch to Desktop Mode: focus an already-running Rust Desktop Companion or launch it locally."""
+        import subprocess
+        import sys
+
+        desktop_mode_state["mode"] = "desktop"
+        delivered = await _broadcast_desktop_mode("desktop")
+        running = await asyncio.to_thread(_is_desktop_companion_running)
+        if running:
+            return {
+                "ok": True,
+                "mode": "desktop",
+                "already_running": True,
+                "launched": False,
+                "notified": delivered,
+                "download_url": DESKTOP_RELEASE_URL,
+            }
+
+        client_host = (request.client.host if request.client else "") or ""
+        is_loopback = client_host in {"127.0.0.1", "::1", "localhost"}
+        binary = _find_desktop_companion_binary() if is_loopback else None
+        if not binary:
+            return {
+                "ok": True,
+                "mode": "desktop",
+                "already_running": False,
+                "launched": False,
+                "notified": delivered,
+                "download_url": DESKTOP_RELEASE_URL,
+            }
+
+        try:
+            project_dir = _resolve_project_dir()
+            popen_kwargs: dict = {
+                "cwd": str(project_dir),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if sys.platform.startswith("win"):
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            subprocess.Popen([binary], **popen_kwargs)
+            return {
+                "ok": True,
+                "mode": "desktop",
+                "already_running": False,
+                "launched": True,
+                "notified": delivered,
+                "download_url": DESKTOP_RELEASE_URL,
+            }
+        except Exception as exc:
+            logger.warning(f"Failed to launch Desktop Companion binary: {exc}")
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to launch Desktop Companion. See server logs for details.",
+            )
+
     @router.websocket("/client-ws")
     async def websocket_endpoint(websocket: WebSocket):
         """WebSocket endpoint for client connections"""

@@ -539,6 +539,37 @@ function renderSpritePacks(packs) {
     btnRow.style.cssText = "display:flex;gap:5px;flex-wrap:wrap;";
     btnRow.appendChild(btn);
 
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "button";
+    renameBtn.className = "sprite-btn";
+    renameBtn.title = "Rename character preset";
+    renameBtn.textContent = "✏️";
+    renameBtn.addEventListener("click", async () => {
+      if (!invoke) return;
+      const entered = window.prompt("Rename character preset:", pack.displayName || pack.id);
+      if (entered == null) return;
+      const trimmed = entered.trim();
+      if (!trimmed || trimmed === pack.displayName) return;
+      renameBtn.disabled = true;
+      try {
+        const res = await invoke("pet_rename_sprite_pack", {
+          packId: pack.id,
+          newName: trimmed,
+        });
+        const freshPacks = await invoke("pet_list_sprite_packs");
+        cachedSpritePacks = Array.isArray(freshPacks) ? freshPacks : [];
+        renderSpritePacks(cachedSpritePacks);
+        if (statusEl) {
+          statusEl.textContent = `Renamed preset to "${res.displayName || trimmed}".`;
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Rename failed: ${err}`;
+      } finally {
+        renameBtn.disabled = false;
+      }
+    });
+    btnRow.appendChild(renameBtn);
+
     const zipBtn = document.createElement("button");
     zipBtn.type = "button";
     zipBtn.className = "sprite-btn";
@@ -598,7 +629,44 @@ function renderSpritePacks(packs) {
 $("btn-refresh-packs")?.addEventListener("click", async () => {
   if (!invoke) return;
   const packs = await invoke("pet_list_sprite_packs").catch(() => []);
-  renderSpritePacks(packs);
+  cachedSpritePacks = Array.isArray(packs) ? packs : [];
+  renderSpritePacks(cachedSpritePacks);
+});
+
+$("btn-new-pack")?.addEventListener("click", async () => {
+  if (!invoke) return;
+  const statusEl = $("pack-status");
+  const entered = window.prompt("New character preset name (e.g. Hana Casual):", "");
+  if (entered == null) return;
+  const trimmed = entered.trim();
+  if (!trimmed) {
+    if (statusEl) statusEl.textContent = "Character preset name cannot be empty.";
+    return;
+  }
+  const btn = $("btn-new-pack");
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = `Creating character preset "${trimmed}"…`;
+  try {
+    const res = await invoke("pet_create_sprite_pack", {
+      name: trimmed,
+      copyCurrent: false,
+    });
+    activeSpritePackId = res.packId || activeSpritePackId;
+    const [freshPacks, freshInv] = await Promise.all([
+      invoke("pet_list_sprite_packs"),
+      invoke("pet_sprite_inventory"),
+    ]);
+    cachedSpritePacks = Array.isArray(freshPacks) ? freshPacks : [];
+    renderSpritePacks(cachedSpritePacks);
+    renderSpriteInventory(freshInv);
+    if (statusEl) {
+      statusEl.textContent = `Created & selected "${res.displayName || trimmed}". Assign poses below using Change….`;
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Create failed: ${err}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 
 $("btn-import-pack")?.addEventListener("click", () => {
