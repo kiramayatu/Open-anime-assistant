@@ -89,6 +89,7 @@ class BasicMemoryAgent(AgentInterface):
         self._vision_llm: Optional[StatelessLLMInterface] = None
         self._coding_llm: Optional[StatelessLLMInterface] = None
         self._automation_llm: Optional[StatelessLLMInterface] = None
+        self._reviewer_llm: Optional[StatelessLLMInterface] = None
 
         self._tool_manager = tool_manager
         self._tool_executor = tool_executor
@@ -477,6 +478,16 @@ class BasicMemoryAgent(AgentInterface):
             (t.get("function", {}).get("name") or t.get("name") or "")
             for t in (tools or [])
         }
+        if (
+            user_text.lower().startswith("/verify ")
+            and "verify_with_reviewer" in tool_names
+        ):
+            return (
+                "[MANDATORY ACTION] The user explicitly requested /verify. "
+                "You MUST call verify_with_reviewer NOW with their task and present the verified result clearly.",
+                "verify_with_reviewer",
+                {"verify_with_reviewer"},
+            )
         has_get = "Get_many_events_in_Google_Calendar" in tool_names
         has_create = "Create_an_event_in_Google_Calendar" in tool_names
         has_update = "Update_an_event_in_Google_Calendar" in tool_names
@@ -950,17 +961,24 @@ class BasicMemoryAgent(AgentInterface):
         vision_llm: Optional[StatelessLLMInterface] = None,
         coding_llm: Optional[StatelessLLMInterface] = None,
         automation_llm: Optional[StatelessLLMInterface] = None,
+        reviewer_llm: Optional[StatelessLLMInterface] = None,
     ) -> None:
         """Attach or update specialist sidecar LLM instances for multi-LLM routing."""
         self._vision_llm = vision_llm
         self._coding_llm = coding_llm
         self._automation_llm = automation_llm
+        self._reviewer_llm = reviewer_llm
 
         has_coding = coding_llm is not None
         has_automation = automation_llm is not None
+        has_reviewer = reviewer_llm is not None
         self._role_router_service = (
-            RoleRouterService(coding_llm=coding_llm, automation_llm=automation_llm)
-            if (has_coding or has_automation)
+            RoleRouterService(
+                coding_llm=coding_llm,
+                automation_llm=automation_llm,
+                reviewer_llm=reviewer_llm,
+            )
+            if (has_coding or has_automation or has_reviewer)
             else None
         )
 
@@ -980,12 +998,20 @@ class BasicMemoryAgent(AgentInterface):
             t
             for t in self._formatted_tools_openai
             if t.get("function", {}).get("name") not in ROLE_ROUTER_TOOL_NAMES
-        ] + get_role_tools_openai(has_coding=has_coding, has_automation=has_automation)
+        ] + get_role_tools_openai(
+            has_coding=has_coding,
+            has_automation=has_automation,
+            has_reviewer=has_reviewer,
+        )
         self._formatted_tools_claude = [
             t
             for t in self._formatted_tools_claude
             if t.get("name") not in ROLE_ROUTER_TOOL_NAMES
-        ] + get_role_tools_claude(has_coding=has_coding, has_automation=has_automation)
+        ] + get_role_tools_claude(
+            has_coding=has_coding,
+            has_automation=has_automation,
+            has_reviewer=has_reviewer,
+        )
 
     def set_mcp_tools(
         self,
@@ -1038,11 +1064,20 @@ class BasicMemoryAgent(AgentInterface):
             )
         has_coding = self._coding_llm is not None
         has_automation = self._automation_llm is not None
+        has_reviewer = self._reviewer_llm is not None
         new_openai.extend(
-            get_role_tools_openai(has_coding=has_coding, has_automation=has_automation)
+            get_role_tools_openai(
+                has_coding=has_coding,
+                has_automation=has_automation,
+                has_reviewer=has_reviewer,
+            )
         )
         new_claude.extend(
-            get_role_tools_claude(has_coding=has_coding, has_automation=has_automation)
+            get_role_tools_claude(
+                has_coding=has_coding,
+                has_automation=has_automation,
+                has_reviewer=has_reviewer,
+            )
         )
         self._formatted_tools_openai = new_openai
         self._formatted_tools_claude = new_claude
@@ -1342,6 +1377,7 @@ class BasicMemoryAgent(AgentInterface):
                 or self._artifact_generation_enabled
                 or self._coding_llm is not None
                 or self._automation_llm is not None
+                or self._reviewer_llm is not None
                 or has_workspace_docs
             ):
                 tools = None

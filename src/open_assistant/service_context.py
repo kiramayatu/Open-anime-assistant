@@ -88,6 +88,7 @@ class ServiceContext:
         self.vision_llm = None
         self.coding_llm = None
         self.automation_llm = None
+        self.reviewer_llm = None
         self.role_providers: dict[str, dict] = {}
         self._session_contexts: weakref.WeakSet["ServiceContext"] = weakref.WeakSet()
 
@@ -98,12 +99,14 @@ class ServiceContext:
             session_ctx.vision_llm = self.vision_llm
             session_ctx.coding_llm = self.coding_llm
             session_ctx.automation_llm = self.automation_llm
+            session_ctx.reviewer_llm = self.reviewer_llm
             session_ctx.role_providers = dict(self.role_providers)
             if session_ctx.agent_engine and hasattr(session_ctx.agent_engine, "set_role_llms"):
                 session_ctx.agent_engine.set_role_llms(
                     vision_llm=self.vision_llm,
                     coding_llm=self.coding_llm,
                     automation_llm=self.automation_llm,
+                    reviewer_llm=self.reviewer_llm,
                 )
 
     def __str__(self):
@@ -555,10 +558,11 @@ class ServiceContext:
             raise
 
     def init_managed_llm_roles(self) -> dict[str, dict]:
-        """Load specialist LLM instances (vision, coding, automation) from the managed store."""
+        """Load specialist LLM instances (vision, coding, automation, reviewer) from the managed store."""
         self.vision_llm = None
         self.coding_llm = None
         self.automation_llm = None
+        self.reviewer_llm = None
         self.role_providers = {}
 
         store_path = managed_store_path()
@@ -574,12 +578,14 @@ class ServiceContext:
         self.vision_llm = role_llms.get("vision")
         self.coding_llm = role_llms.get("coding")
         self.automation_llm = role_llms.get("automation")
+        self.reviewer_llm = role_llms.get("reviewer")
         self.role_providers = role_meta
         if self.agent_engine and hasattr(self.agent_engine, "set_role_llms"):
             self.agent_engine.set_role_llms(
                 vision_llm=self.vision_llm,
                 coding_llm=self.coding_llm,
                 automation_llm=self.automation_llm,
+                reviewer_llm=self.reviewer_llm,
             )
         if role_meta:
             summary = ", ".join(
@@ -596,12 +602,14 @@ class ServiceContext:
             session_ctx.vision_llm = self.vision_llm
             session_ctx.coding_llm = self.coding_llm
             session_ctx.automation_llm = self.automation_llm
+            session_ctx.reviewer_llm = self.reviewer_llm
             session_ctx.role_providers = dict(self.role_providers)
             if session_ctx.agent_engine and hasattr(session_ctx.agent_engine, "set_role_llms"):
                 session_ctx.agent_engine.set_role_llms(
                     vision_llm=self.vision_llm,
                     coding_llm=self.coding_llm,
                     automation_llm=self.automation_llm,
+                    reviewer_llm=self.reviewer_llm,
                 )
         return True
 
@@ -623,6 +631,7 @@ class ServiceContext:
             session_ctx.vision_llm = self.vision_llm
             session_ctx.coding_llm = self.coding_llm
             session_ctx.automation_llm = self.automation_llm
+            session_ctx.reviewer_llm = self.reviewer_llm
             session_ctx.role_providers = dict(self.role_providers)
         return True
 

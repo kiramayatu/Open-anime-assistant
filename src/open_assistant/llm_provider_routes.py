@@ -514,7 +514,7 @@ def init_llm_provider_routes(default_context_cache) -> APIRouter:
             was_active = before_roles.get("main") == provider_id
             was_specialist = any(
                 before_roles.get(r) == provider_id
-                for r in ("vision", "coding", "automation")
+                for r in ("vision", "coding", "automation", "reviewer")
             )
             try:
                 changes = payload.model_dump(exclude_unset=True)
@@ -543,7 +543,7 @@ def init_llm_provider_routes(default_context_cache) -> APIRouter:
             was_active = before_roles.get("main") == provider_id
             was_specialist = any(
                 before_roles.get(r) == provider_id
-                for r in ("vision", "coding", "automation")
+                for r in ("vision", "coding", "automation", "reviewer")
             )
             if not store.delete(provider_id):
                 raise HTTPException(status_code=404, detail="LLM provider not found")

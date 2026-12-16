@@ -72,6 +72,7 @@ class LLMRole(str, Enum):
     VISION = "vision"
     CODING = "coding"
     AUTOMATION = "automation"
+    REVIEWER = "reviewer"
 
 
 _ROLE_STATE_KEYS: dict[LLMRole, str] = {
@@ -79,6 +80,7 @@ _ROLE_STATE_KEYS: dict[LLMRole, str] = {
     LLMRole.VISION: "role:vision",
     LLMRole.CODING: "role:coding",
     LLMRole.AUTOMATION: "role:automation",
+    LLMRole.REVIEWER: "role:reviewer",
 }
 
 _ROLE_MODEL_STATE_KEYS: dict[LLMRole, str] = {
@@ -86,6 +88,7 @@ _ROLE_MODEL_STATE_KEYS: dict[LLMRole, str] = {
     LLMRole.VISION: "role_model:vision",
     LLMRole.CODING: "role_model:coding",
     LLMRole.AUTOMATION: "role_model:automation",
+    LLMRole.REVIEWER: "role_model:reviewer",
 }
 
 

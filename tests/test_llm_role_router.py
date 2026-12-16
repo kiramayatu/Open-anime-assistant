@@ -79,6 +79,7 @@ class TestLLMRoleRouterPart1(unittest.TestCase):
                         "vision": vision_p.provider_id,
                         "coding": coding_p.provider_id,
                         "automation": None,
+                        "reviewer": None,
                     },
                 )
 
@@ -249,7 +250,7 @@ class TestLLMRoleRouterPart1(unittest.TestCase):
                 self.assertEqual(r_list.status_code, 200)
                 self.assertEqual(
                     r_list.json()["role_assignments"],
-                    {"main": p_main, "vision": p_vision, "coding": None, "automation": None},
+                    {"main": p_main, "vision": p_vision, "coding": None, "automation": None, "reviewer": None},
                 )
 
                 # Vision capability probe: supported model -> 200 OK

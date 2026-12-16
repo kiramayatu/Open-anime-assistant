@@ -186,7 +186,7 @@ def load_managed_role_llms(
     """
     role_llms: dict[str, Any] = {}
     role_meta: dict[str, dict[str, Any]] = {}
-    for role in (LLMRole.VISION, LLMRole.CODING, LLMRole.AUTOMATION):
+    for role in (LLMRole.VISION, LLMRole.CODING, LLMRole.AUTOMATION, LLMRole.REVIEWER):
         provider = store.get_provider_for_role(role)
         if provider is None or not provider.model:
             role_llms[role.value] = None

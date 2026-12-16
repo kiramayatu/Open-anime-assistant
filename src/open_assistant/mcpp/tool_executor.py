@@ -388,6 +388,12 @@ class ToolExecutor:
                     task=str(args.get("task") or ""),
                     context=str(args.get("context") or ""),
                 )
+            elif tool_name == "verify_with_reviewer":
+                is_err, text_content = await self._role_router_service.run_reviewer_verify(
+                    task=str(args.get("task") or ""),
+                    draft=str(args.get("draft") or ""),
+                    task_type=str(args.get("task_type") or "coding"),
+                )
             else:
                 is_err, text_content = await self._role_router_service.run_automation_task(
                     instruction=str(args.get("instruction") or ""),
