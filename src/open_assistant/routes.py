@@ -1833,16 +1833,134 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
 
     @router.post("/api/skills/import", dependencies=[Depends(verify_api_key)])
     async def import_assistant_skills(request: Request):
+        from .artifacts.skill_importer import scan_skill_content
+
         body = await _read_json_object(request)
         markdown = str(body.get("markdown") or "")
         if not markdown.strip():
             raise HTTPException(status_code=422, detail="markdown cannot be empty")
+        scan = scan_skill_content("Imported Markdown Bundle", "", markdown)
+        if scan.verdict == "blocked":
+            logger.warning(f"[SECURITY] Blocked unsafe skill markdown import: {scan.summary_message}")
+            raise HTTPException(
+                status_code=400,
+                detail={"message": scan.summary_message, "scan": scan.to_dict()},
+            )
         workspace_manager, artifact_manager = _artifact_managers()
         try:
             with AssistantKnowledgeStore(workspace_manager.root_dir) as kstore:
                 res = kstore.import_skills_markdown(markdown)
             await _refresh_skills()
-            return res
+            return {**res, "scan": scan.to_dict()}
+        finally:
+            artifact_manager.close()
+            workspace_manager.close()
+
+    async def _load_and_scan_external_skill(body: dict):
+        from .artifacts.skill_importer import (
+            fetch_external_skill_markdown,
+            parse_external_skill_markdown,
+            scan_skill_content,
+        )
+
+        raw_url = str(body.get("url") or "").strip()
+        raw_md = str(body.get("markdown") or "")
+        filename = str(body.get("filename") or "").strip()
+
+        if raw_url:
+            try:
+                resolved_url, fetched_md = await fetch_external_skill_markdown(raw_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            source_label = resolved_url
+            fallback_title = Path(resolved_url.split("?", 1)[0]).parent.name or "External Skill"
+            md_to_scan = fetched_md
+        elif raw_md.strip():
+            source_label = filename or "uploaded_skill.md"
+            fallback_title = Path(source_label).stem if filename else "External Skill"
+            md_to_scan = raw_md
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail="Provide either an HTTPS 'url' or 'markdown' content for SKILL.md.",
+            )
+
+        # Scan raw markdown BEFORE stripping HTML comments so hidden HTML comment attacks are caught
+        try:
+            parsed = parse_external_skill_markdown(
+                md_to_scan,
+                source_label=source_label,
+                fallback_title=fallback_title,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        scan = scan_skill_content(parsed.title, parsed.description, md_to_scan)
+        return parsed, scan
+
+    @router.post("/api/skills/external/preview", dependencies=[Depends(verify_api_key)])
+    async def preview_external_skill(request: Request):
+        """Fetch/parse an external SKILL.md and return its security scan report without installing."""
+        body = await _read_json_object(request)
+        parsed, scan = await _load_and_scan_external_skill(body)
+        return {
+            "ok": True,
+            "skill": parsed.to_dict(),
+            "scan": scan.to_dict(),
+        }
+
+    @router.post("/api/skills/external/install", dependencies=[Depends(verify_api_key)])
+    async def install_external_skill(request: Request):
+        """Scan and install an external SKILL.md into AssistantKnowledgeStore (hard-blocks malicious skills)."""
+        body = await _read_json_object(request)
+        confirm_warnings = bool(body.get("confirm_warnings", False))
+        enabled = bool(body.get("enabled", True))
+        trigger_mode = str(body.get("trigger_mode") or "auto_trigger")
+
+        parsed, scan = await _load_and_scan_external_skill(body)
+        if scan.verdict == "blocked":
+            logger.warning(
+                f"[SECURITY] Blocked malicious external SKILL.md '{parsed.title}' "
+                f"from {parsed.source_label}: {scan.summary_message}"
+            )
+            raise HTTPException(
+                status_code=400,
+                detail={"message": scan.summary_message, "scan": scan.to_dict()},
+            )
+
+        if scan.verdict == "warning" and not confirm_warnings:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": scan.summary_message,
+                    "requires_confirmation": True,
+                    "scan": scan.to_dict(),
+                },
+            )
+
+        workspace_manager, artifact_manager = _artifact_managers()
+        try:
+            with AssistantKnowledgeStore(workspace_manager.root_dir) as kstore:
+                skill, dedup_status = kstore.create_skill_smart(
+                    title=parsed.title,
+                    content=parsed.content,
+                    summary=parsed.description,
+                    enabled=enabled,
+                    trigger_mode=trigger_mode,
+                    triggers=parsed.triggers,
+                    dedup_mode="merge",
+                )
+                _, used_chars, max_chars = kstore.build_active_skills_prompt()
+            applied = await _refresh_skills()
+            return {
+                "ok": True,
+                "skill": skill.to_dict(),
+                "dedup_status": dedup_status,
+                "scan": scan.to_dict(),
+                "budget_used_chars": used_chars,
+                "budget_max_chars": max_chars,
+                "runtime_applied": applied,
+            }
         finally:
             artifact_manager.close()
             workspace_manager.close()

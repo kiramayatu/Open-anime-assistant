@@ -11,6 +11,10 @@ const btnLiveWatch = document.getElementById("btn-live-watch");
 const slashHintsEl = document.getElementById("slash-hints");
 
 const SLASH_COMMANDS = [
+  { cmd: "/verify ", label: "/verify", desc: "Cloud Reviewer check" },
+  { cmd: "/remember ", label: "/remember", desc: "Save pinned memory" },
+  { cmd: "/forget ", label: "/forget", desc: "Forget memory topic" },
+  { cmd: "/memories", label: "/memories", desc: "List saved memories" },
   { cmd: "/timer 25m ", label: "/timer", desc: "Focus timer" },
   { cmd: "/alarm 08:00 ", label: "/alarm", desc: "Set alarm" },
   { cmd: "/todo add ", label: "/todo", desc: "Quick to-do" },
@@ -698,14 +702,124 @@ function handleSlashCommand(raw) {
     appendMessage("system", "Usage: /todo list | /todo add <task> | /todo done <number> | /todo clear");
     return true;
   }
+  if (cmd === "/verify") {
+    const task = arg.trim();
+    if (!task) {
+      appendMessage("system", "Usage: /verify <coding, translation, or reasoning task>");
+      return true;
+    }
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      appendMessage("system", "Not connected to server. Open ⚙ Settings → Connection first.");
+      return true;
+    }
+    state.liveModeMuted = false;
+    state.lastUserPrompt = `/verify ${task}`;
+    invoke?.("mood_record_event", { kind: "chat" }).catch(() => {});
+    appendMessage("user", `🏛 /verify ${task}`);
+    state.streamingEl = null;
+    state.ws.send(JSON.stringify({ type: "text-input", text: `/verify ${task}` }));
+    return true;
+  }
+  if (cmd === "/remember") {
+    const fact = arg.trim();
+    if (!fact) {
+      appendMessage("system", "Usage: /remember <fact or preference to pin in Hana's memory>");
+      return true;
+    }
+    brainApiRequest("/api/brain/memories", "POST", {
+      content: fact,
+      category: "preference",
+      pinned: true,
+    })
+      .then((res) => {
+        const savedText = res?.memory?.content || fact;
+        appendMessage("system", `💡 Pinned to Hana's memory: "${savedText}"`);
+      })
+      .catch((err) => appendMessage("system", `Memory save failed: ${err?.message || err}`));
+    return true;
+  }
+  if (cmd === "/memories") {
+    const q = arg.trim();
+    const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+    brainApiRequest(`/api/brain/memories${qs}`, "GET")
+      .then((res) => {
+        const items = Array.isArray(res?.memories) ? res.memories : [];
+        if (items.length === 0) {
+          appendMessage(
+            "system",
+            q ? `💡 No saved memories matching "${q}".` : "💡 No saved memories yet. Use `/remember <fact>` to add one."
+          );
+          return;
+        }
+        const top = items.slice(0, 8).map(
+          (m, idx) => `${idx + 1}. ${m.pinned ? "📌 " : ""}${m.content}`
+        );
+        const more = items.length > 8 ? `\n…and ${items.length - 8} more` : "";
+        appendMessage("system", `💡 Saved Memories (${items.length}):\n${top.join("\n")}${more}`);
+      })
+      .catch((err) => appendMessage("system", `Could not load memories: ${err?.message || err}`));
+    return true;
+  }
+  if (cmd === "/forget") {
+    const q = arg.trim();
+    if (!q) {
+      appendMessage("system", "Usage: /forget <topic or keyword to remove from memory>");
+      return true;
+    }
+    (async () => {
+      try {
+        const res = await brainApiRequest(`/api/brain/memories?q=${encodeURIComponent(q)}`, "GET");
+        const needle = q.toLowerCase();
+        const matches = (Array.isArray(res?.memories) ? res.memories : []).filter((m) =>
+          String(m.content || "").toLowerCase().includes(needle)
+        );
+        if (matches.length === 0) {
+          appendMessage("system", `💡 No memories found matching "${q}".`);
+          return;
+        }
+        const toDelete = matches.slice(0, 5);
+        for (const m of toDelete) {
+          await brainApiRequest(`/api/brain/memories/${encodeURIComponent(m.memory_id)}`, "DELETE");
+        }
+        const summary = toDelete.map((m) => `• "${m.content}"`).join("\n");
+        appendMessage(
+          "system",
+          `🧹 Forgot ${toDelete.length} memor${toDelete.length === 1 ? "y" : "ies"}:\n${summary}`
+        );
+      } catch (err) {
+        appendMessage("system", `Forget failed: ${err?.message || err}`);
+      }
+    })();
+    return true;
+  }
   if (cmd === "/help") {
     appendMessage(
       "system",
-      "Commands: /timer [mins] [label], /alarm HH:MM [label], /todo [add|list|done|clear], /translate, /audio [off], /screen [q], /clip, /remind 15m <msg>, /stealth [mins|off], /avatar [chibi|live2d|full], /studio, /settings, /walk, /clear"
+      "Commands: /verify <task>, /remember <fact>, /forget <topic>, /memories [q], /timer [mins] [label], /alarm HH:MM [label], /todo [add|list|done|clear], /translate, /audio [off], /screen [q], /clip, /remind 15m <msg>, /stealth [mins|off], /avatar [chibi|live2d|full], /studio, /settings, /walk, /clear"
     );
     return true;
   }
   return false;
+}
+
+async function brainApiRequest(path, method = "GET", body = null) {
+  const base = (state.settings?.connection?.serverUrl || "http://127.0.0.1:12393").replace(/\/+$/, "");
+  const headers = {};
+  if (state.apiKey) headers["Authorization"] = `Bearer ${state.apiKey}`;
+  if (body !== null) headers["Content-Type"] = "application/json";
+  const resp = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body !== null ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch (_) {}
+  if (!resp.ok) {
+    throw new Error(data?.detail || `HTTP ${resp.status}`);
+  }
+  return data;
 }
 
 function updateSlashHints() {

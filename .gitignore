@@ -106,6 +106,7 @@ mcp_servers.json
 .agents/
 graphify-out/
 generated_files/
+backups/
 certs/
 data/
 n8n_data/

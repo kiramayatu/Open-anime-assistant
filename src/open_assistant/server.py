@@ -228,7 +228,7 @@ class WebSocketServer:
         # Mount static files with origin-checked CORS handlers
         cors_kwargs = {
             "allowed_origins": allowed_origins,
-            "origin_regex": lan_origin_regex,
+            "origin_regex": origin_regex,
         }
         self.app.mount(
             "/live2d-models",
