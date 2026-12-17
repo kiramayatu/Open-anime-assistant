@@ -113,6 +113,16 @@ def validate_mcp_server_input(
             s = str(item)
             if "\x00" in s:
                 raise ValueError("Null bytes are not allowed in command arguments.")
+            low_arg = s.strip().lower()
+            if clean_command in {"python", "python3"} and (
+                low_arg == "-c" or low_arg.startswith("-c")
+            ):
+                raise ValueError("Inline '-c' code execution is blocked for stdio MCP servers.")
+            if clean_command == "node" and (
+                low_arg in {"-e", "--eval", "-p", "--print"}
+                or low_arg.startswith(("--eval=", "--print="))
+            ):
+                raise ValueError("Inline '-e/--eval' code execution is blocked for stdio MCP servers.")
             clean_args.append(s)
         clean_url = None
         if env:

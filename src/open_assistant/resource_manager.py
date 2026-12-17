@@ -378,8 +378,20 @@ def init_resource_manager_routes(default_context_cache) -> APIRouter:
             "resources": get_system_resources(),
         }
 
+    def _require_loopback_for_pip(request: Request) -> None:
+        if os.environ.get("OLV_ALLOW_REMOTE_PIP", "").strip() == "1":
+            return
+        host = (request.client.host if request.client else "") or ""
+        if host not in {"127.0.0.1", "::1", "localhost"}:
+            logger.warning(f"[SECURITY] Blocked non-loopback package install/uninstall from {host}")
+            raise HTTPException(
+                status_code=403,
+                detail="Installing or uninstalling Python packages is restricted to localhost.",
+            )
+
     @router.post("/{module_id}/install", dependencies=[Depends(verify_api_key)])
-    async def install_resource_packages(module_id: str) -> dict[str, Any]:
+    async def install_resource_packages(module_id: str, request: Request) -> dict[str, Any]:
+        _require_loopback_for_pip(request)
         if module_id not in MODULE_SPECS:
             raise HTTPException(status_code=404, detail=f"Unknown module '{module_id}'")
         try:
@@ -392,7 +404,8 @@ def init_resource_manager_routes(default_context_cache) -> APIRouter:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/{module_id}/uninstall", dependencies=[Depends(verify_api_key)])
-    async def uninstall_resource_packages(module_id: str) -> dict[str, Any]:
+    async def uninstall_resource_packages(module_id: str, request: Request) -> dict[str, Any]:
+        _require_loopback_for_pip(request)
         if module_id not in MODULE_SPECS:
             raise HTTPException(status_code=404, detail=f"Unknown module '{module_id}'")
         try:

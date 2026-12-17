@@ -1281,6 +1281,192 @@ async function init() {
   if (!cfg.firstRunCompleted) {
     openWizard();
   }
+  loadDesktopCustomCommands();
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Platform Custom Voice & App Commands (synced with backend + local check)
+// ---------------------------------------------------------------------------
+async function cmdBackendFetch(path, method = "GET", body = undefined) {
+  const base = ($("serverUrl")?.value || "http://127.0.0.1:12393").trim().replace(/\/+$/, "");
+  const key = ($("apiKey")?.value || "").trim();
+  const headers = {};
+  if (key) headers.Authorization = `Bearer ${key}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const resp = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch (_) {}
+  if (!resp.ok) {
+    throw new Error(data?.detail || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+function syncCmdActionFields() {
+  const t = $("cmdActionType")?.value || "launch_app";
+  if ($("cmd-app-fields")) $("cmd-app-fields").style.display = t === "launch_app" ? "block" : "none";
+  if ($("cmd-url-field")) $("cmd-url-field").style.display = t === "open_url" ? "block" : "none";
+  if ($("cmd-media-field")) $("cmd-media-field").style.display = t === "media_control" ? "block" : "none";
+  if ($("cmd-slash-field")) $("cmd-slash-field").style.display = t === "assistant_action" ? "block" : "none";
+}
+
+$("cmdActionType")?.addEventListener("change", syncCmdActionFields);
+$("btn-cmd-toggle-new")?.addEventListener("click", () => {
+  const box = $("cmd-new-box");
+  if (box) box.style.display = box.style.display === "none" ? "block" : "none";
+});
+$("btn-cmd-refresh")?.addEventListener("click", () => loadDesktopCustomCommands());
+
+$("btn-cmd-create")?.addEventListener("click", async () => {
+  const statusEl = $("cmd-status");
+  const triggers = ($("cmdTriggers")?.value || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const action_type = $("cmdActionType")?.value || "launch_app";
+  const hasQuery = triggers.some((t) => t.toLowerCase().includes("{query}"));
+  const payload = {
+    name: ($("cmdName")?.value || "").trim(),
+    triggers,
+    match_mode: hasQuery ? "prefix" : "contains",
+    action_type,
+    reply_text: ($("cmdReplyText")?.value || "").trim(),
+    target: {
+      windows: action_type === "launch_app" ? ($("cmdWinTarget")?.value || "").trim() : "",
+      linux: action_type === "launch_app" ? ($("cmdLinTarget")?.value || "").trim() : "",
+      url: action_type === "open_url" ? ($("cmdUrlTarget")?.value || "").trim() : "",
+      media_action: action_type === "media_control" ? $("cmdMediaTarget")?.value || "play_pause" : "",
+      slash_command: action_type === "assistant_action" ? ($("cmdSlashTarget")?.value || "").trim() : "",
+    },
+  };
+  try {
+    await cmdBackendFetch("/api/commands", "POST", payload);
+    if ($("cmdName")) $("cmdName").value = "";
+    if ($("cmdTriggers")) $("cmdTriggers").value = "";
+    if ($("cmdWinTarget")) $("cmdWinTarget").value = "";
+    if ($("cmdLinTarget")) $("cmdLinTarget").value = "";
+    if ($("cmdUrlTarget")) $("cmdUrlTarget").value = "";
+    if ($("cmdSlashTarget")) $("cmdSlashTarget").value = "";
+    if ($("cmdReplyText")) $("cmdReplyText").value = "";
+    if ($("cmd-new-box")) $("cmd-new-box").style.display = "none";
+    if (statusEl) statusEl.textContent = "✓ Saved voice command!";
+    loadDesktopCustomCommands();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Save failed: ${err.message || err}`;
+  }
+});
+
+async function loadDesktopCustomCommands() {
+  const listEl = $("cmd-list");
+  const statusEl = $("cmd-status");
+  if (!listEl) return;
+  try {
+    const res = await cmdBackendFetch("/api/commands", "GET");
+    const cmds = Array.isArray(res?.commands) ? res.commands : [];
+    listEl.textContent = "";
+    for (const cmd of cmds) {
+      let localInstalled = cmd.availability?.installed !== false;
+      let localPath = cmd.availability?.resolved_path || "";
+      if (invoke && cmd.action_type === "launch_app") {
+        try {
+          const chk = await invoke("command_check_installed", { target: cmd.target || {} });
+          localInstalled = Boolean(chk?.installed);
+          localPath = chk?.resolvedPath || "";
+        } catch (_) {}
+      }
+
+      const card = document.createElement("div");
+      card.className = "update-card";
+      card.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;";
+
+      const info = document.createElement("div");
+      const title = document.createElement("div");
+      title.style.cssText = "font-weight:700;font-size:13.5px;";
+      title.textContent = `${cmd.name} [${cmd.action_type}] `;
+      if (cmd.action_type === "launch_app") {
+        const badge = document.createElement("span");
+        badge.style.cssText = localInstalled
+          ? "font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(34,197,94,0.2);color:#86efac;"
+          : "font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(245,158,11,0.22);color:#fde68a;";
+        badge.textContent = localInstalled ? "Installed ✓" : "Not Found ⚠";
+        if (localPath) badge.title = localPath;
+        title.appendChild(badge);
+      }
+
+      const trigs = document.createElement("div");
+      trigs.className = "hint";
+      trigs.textContent = `Triggers: ${(cmd.triggers || []).map((t) => `"${t}"`).join(", ")}`;
+
+      info.append(title, trigs);
+
+      const btns = document.createElement("div");
+      btns.className = "actions-inline";
+
+      const tog = document.createElement("button");
+      tog.type = "button";
+      tog.className = cmd.enabled ? "primary-btn" : "secondary-btn";
+      tog.textContent = cmd.enabled ? "Enabled" : "Off";
+      tog.addEventListener("click", async () => {
+        try {
+          await cmdBackendFetch(`/api/commands/${encodeURIComponent(cmd.id)}`, "PUT", {
+            enabled: !cmd.enabled,
+          });
+          loadDesktopCustomCommands();
+        } catch (err) {
+          if (statusEl) statusEl.textContent = `Update failed: ${err.message}`;
+        }
+      });
+
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "secondary-btn";
+      testBtn.textContent = "▶ Test";
+      testBtn.addEventListener("click", async () => {
+        if (invoke && (cmd.action_type === "launch_app" || cmd.action_type === "media_control" || cmd.action_type === "open_url")) {
+          const target = { ...(cmd.target || {}) };
+          if (cmd.action_type === "open_url" && target.url) {
+            target.url = target.url.replace(/\{query\}/gi, "lofi+beats");
+          }
+          const r = await invoke("command_execute_local", {
+            actionType: cmd.action_type,
+            target,
+            name: cmd.name,
+          }).catch((e) => ({ ok: false, message: String(e) }));
+          if (statusEl) statusEl.textContent = r?.message || "Executed.";
+        } else {
+          const r = await cmdBackendFetch(`/api/commands/${encodeURIComponent(cmd.id)}/test`, "POST", {}).catch(
+            (e) => ({ spoken_reply: e.message })
+          );
+          if (statusEl) statusEl.textContent = r?.spoken_reply || "Executed.";
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "secondary-btn";
+      delBtn.textContent = "🗑";
+      delBtn.addEventListener("click", async () => {
+        try {
+          await cmdBackendFetch(`/api/commands/${encodeURIComponent(cmd.id)}`, "DELETE");
+          loadDesktopCustomCommands();
+        } catch (err) {
+          if (statusEl) statusEl.textContent = `Delete failed: ${err.message}`;
+        }
+      });
+
+      btns.append(tog, testBtn, delBtn);
+      card.append(info, btns);
+      listEl.appendChild(card);
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Connect to backend server to manage synced voice commands (${err.message || err}).`;
+  }
 }
 
 init();

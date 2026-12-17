@@ -95,6 +95,17 @@ class TestResourceManager(unittest.TestCase):
             headers=headers,
         )
 
+        # SEC-06: Remote (non-loopback) clients cannot run uv pip install/uninstall
+        remote_client = TestClient(app, client=("198.51.100.77", 54000))
+        self.assertEqual(
+            remote_client.post("/api/resources/documents/install", headers=headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            remote_client.post("/api/resources/documents/uninstall", headers=headers).status_code,
+            403,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

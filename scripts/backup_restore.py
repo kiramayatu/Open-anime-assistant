@@ -41,7 +41,9 @@ MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB total archive safety cap
 ROOT_FILES = (
     "conf.yaml",
     "conf.yaml.backup",
+    "data/resource_modules.json",
     ".resource_modules.json",
+    ".custom_commands.json",
     ".llm_provider_secret.key",
 )
 
@@ -63,7 +65,12 @@ BACKUP_DIRS = (
 )
 
 SENSITIVE_SUFFIXES = (".sqlite3", ".key")
-SENSITIVE_NAMES = {"conf.yaml", "conf.yaml.backup", ".llm_provider_secret.key"}
+SENSITIVE_NAMES = {
+    "conf.yaml",
+    "conf.yaml.backup",
+    ".custom_commands.json",
+    ".llm_provider_secret.key",
+}
 
 
 class BackupRestoreError(RuntimeError):
@@ -373,6 +380,22 @@ def restore_backup(
             if src_fh is None:
                 continue
             data = src_fh.read()
+
+            if rel == ".custom_commands.json":
+                try:
+                    raw_cmds = json.loads(data.decode("utf-8"))
+                    items = raw_cmds.get("commands", []) if isinstance(raw_cmds, dict) else []
+                    sys_src = str(Path(__file__).resolve().parents[1] / "src")
+                    if sys_src not in sys.path:
+                        sys.path.insert(0, sys_src)
+                    from open_assistant.commands.store import CustomCommand
+
+                    for entry in items:
+                        CustomCommand.model_validate(entry)
+                except Exception as exc:
+                    raise BackupRestoreError(
+                        f"Unsafe or invalid .custom_commands.json in backup archive: {exc}"
+                    ) from exc
 
             tmp_fd, tmp_dest_str = tempfile.mkstemp(
                 prefix=".restore_", dir=str(dest.parent)

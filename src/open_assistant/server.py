@@ -20,6 +20,7 @@ from .tts_provider_routes import init_tts_provider_routes
 from .mcp_routes import init_mcp_routes
 from .avatar_manager import init_avatar_model_routes
 from .resource_manager import init_resource_manager_routes
+from .manga_routes import init_manga_routes
 from .service_context import ServiceContext
 from .config_manager.utils import Config
 
@@ -156,7 +157,12 @@ class WebSocketServer:
             for o in os.environ.get("OLV_ALLOWED_ORIGINS", "").split(",")
             if o.strip()
         ]
-        allowed_origins = list(dict.fromkeys(configured_origins + env_origins))
+        tauri_origins = [
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ]
+        allowed_origins = list(dict.fromkeys(configured_origins + env_origins + ([] if "*" in configured_origins else tauri_origins)))
         # Default to loopback-only CORS; opt-in private LAN/Tailscale regex via OLV_ALLOW_LAN_ORIGINS=1
         # (or specify exact remote origins in OLV_ALLOWED_ORIGINS, e.g. https://hana.tailnet.ts.net).
         allow_lan = os.environ.get("OLV_ALLOW_LAN_ORIGINS", "").strip().lower() in {
@@ -208,6 +214,9 @@ class WebSocketServer:
         )
         self.app.include_router(
             init_resource_manager_routes(default_context_cache=self.default_context_cache),
+        )
+        self.app.include_router(
+            init_manga_routes(default_context_cache=self.default_context_cache),
         )
 
         # Initialize and include proxy routes if proxy is enabled

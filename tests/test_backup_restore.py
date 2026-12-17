@@ -26,9 +26,11 @@ class TestBackupRestore(unittest.TestCase):
             src = Path(src_tmp)
             dst = Path(dst_tmp)
 
-            # Seed conf.yaml, encryption key, SQLite WAL DB, chat history, and Brain knowledge DB
+            # Seed conf.yaml, encryption key, resource modules, SQLite WAL DB, chat history, and Brain knowledge DB
             (src / "conf.yaml").write_text("system_config:\n  api_key: olv_test123\n", encoding="utf-8")
             (src / ".llm_provider_secret.key").write_bytes(b"K" * 32)
+            (src / "data").mkdir(parents=True, exist_ok=True)
+            (src / "data" / "resource_modules.json").write_text('{"enabled":{"ocr":false}}', encoding="utf-8")
 
             conn = sqlite3.connect(src / ".llm_providers.sqlite3")
             conn.execute("PRAGMA journal_mode=WAL")
@@ -64,6 +66,7 @@ class TestBackupRestore(unittest.TestCase):
             self.assertTrue(restored["ok"])
             self.assertIn("olv_test123", (dst / "conf.yaml").read_text(encoding="utf-8"))
             self.assertEqual((dst / ".llm_provider_secret.key").read_bytes(), b"K" * 32)
+            self.assertIn('"ocr":false', (dst / "data" / "resource_modules.json").read_text(encoding="utf-8"))
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE((dst / ".llm_provider_secret.key").stat().st_mode), 0o600)
 

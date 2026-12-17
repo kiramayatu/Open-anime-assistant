@@ -78,6 +78,7 @@ class WebSocketHandler:
         self.received_data_buffers: Dict[str, np.ndarray] = {}
         self.active_history_by_conf: Dict[str, str] = {}
         self._pending_reminders: List[Dict[str, Any]] = []
+        self.companion_client_uids: set[str] = set()
 
         # Message handlers mapping
         self._message_handlers = self._init_message_handlers()
@@ -107,6 +108,8 @@ class WebSocketHandler:
             "request-init-config": self._handle_init_config_request,
             "init-or-resume-history": self._handle_init_or_resume_history,
             "heartbeat": self._handle_heartbeat,
+            "auth": self._handle_heartbeat,
+            "register-client-role": self._handle_register_client_role,
         }
 
     async def handle_new_connection(
@@ -374,6 +377,7 @@ class WebSocketHandler:
         )
 
         # Clean up other client data
+        self.companion_client_uids.discard(client_uid)
         self.client_connections.pop(client_uid, None)
         context = self.client_contexts.pop(client_uid, None)
         self.received_data_buffers.pop(client_uid, None)
@@ -392,6 +396,7 @@ class WebSocketHandler:
 
     async def _cleanup_failed_connection(self, client_uid: str) -> None:
         """Clean up failed connection data"""
+        self.companion_client_uids.discard(client_uid)
         self.client_connections.pop(client_uid, None)
         context = self.client_contexts.pop(client_uid, None)
         self.received_data_buffers.pop(client_uid, None)
@@ -712,6 +717,13 @@ class WebSocketHandler:
                         json.dumps({"type": "control", "text": "mic-audio-end"})
                     )
 
+    async def _handle_register_client_role(
+        self, websocket: WebSocket, client_uid: str, data: WSMessage
+    ) -> None:
+        role = str(data.get("role") or "").strip().lower()
+        if role == "desktop_companion":
+            self.companion_client_uids.add(client_uid)
+
     async def _handle_conversation_trigger(
         self, websocket: WebSocket, client_uid: str, data: WSMessage
     ) -> None:
@@ -729,6 +741,7 @@ class WebSocketHandler:
             current_conversation_tasks=self.current_conversation_tasks,
             broadcast_to_group=self.broadcast_to_group,
             on_history_updated=self.broadcast_history_sync,
+            companion_client_uids=self.companion_client_uids,
         )
 
     def _prune_pending_reminders(self) -> None:

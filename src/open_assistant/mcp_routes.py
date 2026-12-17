@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 import shutil
 from typing import Any, Callable, Optional
@@ -112,9 +113,21 @@ def init_mcp_routes(
                 "allowed_tools_count": allowed_count,
             }
 
+    def _require_loopback_for_stdio(request: Request) -> None:
+        if os.environ.get("OLV_ALLOW_REMOTE_STDIO_MCP", "").strip() == "1":
+            return
+        host = (request.client.host if request.client else "") or ""
+        if host not in {"127.0.0.1", "::1", "localhost"}:
+            logger.warning(f"[SECURITY] Blocked non-loopback stdio MCP configuration attempt from {host}")
+            raise HTTPException(
+                status_code=403,
+                detail="Creating or editing local 'stdio' MCP commands is restricted to localhost.",
+            )
+
     @router.post("/api/mcp/servers", dependencies=[Depends(verify_api_key)])
     async def create_mcp_server(request: Request, background_tasks: BackgroundTasks):
         body = await _read_json_object(request)
+        transport = str(body.get("transport") or "stdio").strip().lower()
         raw_url = body.get("url")
         if raw_url:
             from .utils.net_safety import validate_outbound_url
@@ -123,6 +136,25 @@ def init_mcp_routes(
                 raw_url = validate_outbound_url(str(raw_url), allow_local=True)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc))
+        try:
+            from .config_manager.mcp_store import validate_mcp_server_input
+
+            validate_mcp_server_input(
+                name=str(body.get("name") or ""),
+                transport=transport,
+                command=str(body.get("command") or ""),
+                args=body.get("args") or [],
+                url=raw_url,
+                env=body.get("env"),
+                headers=body.get("headers"),
+                cwd=body.get("cwd"),
+                timeout_seconds=body.get("timeout_seconds", 30.0),
+                allowed_tools=body.get("allowed_tools") or [],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        if transport == "stdio":
+            _require_loopback_for_stdio(request)
         try:
             with _open_store() as store:
                 srv = store.create_server(
@@ -151,6 +183,17 @@ def init_mcp_routes(
         server_id: str, request: Request, background_tasks: BackgroundTasks
     ):
         body = await _read_json_object(request)
+        with _open_store() as check_store:
+            existing_srv = check_store.get_server(server_id)
+        if existing_srv is None:
+            raise HTTPException(status_code=404, detail="MCP server not found")
+        next_transport = str(body.get("transport") or existing_srv.transport).strip().lower()
+        touches_stdio_exec = (
+            next_transport == "stdio"
+            and any(k in body for k in ("transport", "command", "args", "env", "cwd"))
+        )
+        if touches_stdio_exec:
+            _require_loopback_for_stdio(request)
         if "url" in body and body["url"]:
             from .utils.net_safety import validate_outbound_url
 

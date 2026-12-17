@@ -16,6 +16,7 @@
           <button class="tab" data-tab="animations">Animations</button>
           <button class="tab" data-tab="mood">Mood &amp; Greetings</button>
           <button class="tab" data-tab="alarms">Timers &amp; Alarms</button>
+          <button class="tab" data-tab="commands">Voice Commands</button>
           <button class="tab" data-tab="bubble">Bubble Chat</button>
           <button class="tab" data-tab="screen">Screen Read (Cron)</button>
           <button class="tab" data-tab="stealth">Stealth &amp; Privacy</button>
@@ -488,6 +489,78 @@
             </div>
             <div id="update-status" class="status-text"></div>
           </div>
+        </section>
+
+        <section class="panel" id="tab-commands">
+          <div class="anim-header">
+            <div>
+              <h2>Custom Voice &amp; App Commands</h2>
+              <p class="hint">
+                Say or type phrases like <code>Hana, please open Chrome</code> or <code>search YouTube for {query}</code>. Works across Windows, Linux, Web Studio &amp; Desktop Companion.
+              </p>
+            </div>
+            <div class="actions-inline">
+              <button id="btn-cmd-toggle-new" class="primary-btn" type="button">+ New Command</button>
+              <button id="btn-cmd-refresh" class="secondary-btn" type="button">Refresh</button>
+            </div>
+          </div>
+          <div id="cmd-status" class="status-text" style="margin-bottom:8px;"></div>
+
+          <div id="cmd-new-box" class="update-card" style="display:none;margin-bottom:12px;">
+            <label>
+              Command Name
+              <input id="cmdName" type="text" placeholder="e.g. Spotify or Wikipedia Search" />
+            </label>
+            <label>
+              Triggers (comma-separated; use <code>{query}</code> for web searches)
+              <input id="cmdTriggers" type="text" placeholder="open spotify, launch spotify" />
+            </label>
+            <label>
+              Action Type
+              <select id="cmdActionType">
+                <option value="launch_app">Launch Desktop App (Windows &amp; Linux)</option>
+                <option value="open_url">Open Web URL / {query} Search</option>
+                <option value="media_control">Media Control (Play/Pause/Next/Mute)</option>
+                <option value="assistant_action">Run Bubble Slash Command (e.g. /timer 25m)</option>
+              </select>
+            </label>
+            <div id="cmd-app-fields">
+              <label>
+                Windows Executable / Alias
+                <input id="cmdWinTarget" type="text" placeholder="e.g. spotify.exe or chrome.exe" />
+              </label>
+              <label>
+                Linux Executable / Alias
+                <input id="cmdLinTarget" type="text" placeholder="e.g. spotify, google-chrome, code" />
+              </label>
+            </div>
+            <label id="cmd-url-field" style="display:none;">
+              Target HTTPS URL
+              <input id="cmdUrlTarget" type="text" placeholder="https://www.youtube.com/results?search_query={query}" />
+            </label>
+            <label id="cmd-media-field" style="display:none;">
+              Media Action
+              <select id="cmdMediaTarget">
+                <option value="play_pause">play_pause</option>
+                <option value="next">next</option>
+                <option value="previous">previous</option>
+                <option value="mute">mute</option>
+              </select>
+            </label>
+            <label id="cmd-slash-field" style="display:none;">
+              Bubble Slash Command
+              <input id="cmdSlashTarget" type="text" placeholder="/timer 25m Focus" />
+            </label>
+            <label>
+              Hana's Spoken Reply
+              <input id="cmdReplyText" type="text" placeholder="Opening Spotify for you!" />
+            </label>
+            <div class="actions-inline">
+              <button id="btn-cmd-create" class="primary-btn" type="button">Save Command</button>
+            </div>
+          </div>
+
+          <div id="cmd-list" style="display:flex;flex-direction:column;gap:8px;"></div>
         </section>
 
         <footer class="footer-bar">

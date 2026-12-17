@@ -258,13 +258,28 @@ class TestMCPRoutesAndHotReloadPart2(unittest.TestCase):
             self.assertEqual(r_create.json()["server"]["masked_headers"], {"Authorization": "***"})
             self.assertEqual(ctx.reload_calls, 1)
 
-            # 4. Security: invalid stdio command returns 422
+            # 4. Security: invalid stdio command or inline eval (-c/-e) returns 422, and remote stdio returns 403
             r_bad = client.post(
                 "/api/mcp/servers",
                 headers=headers,
                 json={"name": "evil", "transport": "stdio", "command": "rm", "args": ["-rf", "/"]},
             )
             self.assertEqual(r_bad.status_code, 422)
+
+            r_eval = client.post(
+                "/api/mcp/servers",
+                headers=headers,
+                json={"name": "pyeval", "transport": "stdio", "command": "python3", "args": ["-c", "print(1)"]},
+            )
+            self.assertEqual(r_eval.status_code, 422)
+
+            remote_mcp = TestClient(app, client=("198.51.100.25", 53000))
+            r_rem_stdio = remote_mcp.post(
+                "/api/mcp/servers",
+                headers=headers,
+                json={"name": "rem_uvx", "transport": "stdio", "command": "uvx", "args": ["mcp-server-time"]},
+            )
+            self.assertEqual(r_rem_stdio.status_code, 403)
 
             # 5. Live tool discovery via /test endpoint
             fake_tools = [

@@ -8,6 +8,7 @@ and Unicode/HTML obfuscation before any skill touches Hana's system prompt.
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 import re
@@ -17,7 +18,7 @@ from urllib.parse import urlparse
 import httpx
 import yaml
 
-from ..utils.net_safety import validate_outbound_url
+from ..utils.net_safety import _check_ip_allowed, validate_outbound_url
 from .skill_distiller import sanitize_framed_text
 
 MAX_SKILL_FETCH_BYTES = 128 * 1024  # 128 KB hard cap for external SKILL.md
@@ -193,38 +194,65 @@ async def fetch_external_skill_markdown(
 ) -> tuple[str, str]:
     """Fetch a remote SKILL.md over HTTPS with redirect-hop SSRF checks and size limits."""
     current_url = normalize_external_skill_url(url)
+    validate_outbound_url(current_url, allow_local=False, require_dns=True)
 
     async with httpx.AsyncClient(follow_redirects=False, timeout=timeout_s) as client:
         for _ in range(MAX_REDIRECT_HOPS + 1):
-            resp = await client.get(
+            async with client.stream(
+                "GET",
                 current_url,
                 headers={"Accept": "text/markdown, text/plain;q=0.9, */*;q=0.1"},
-            )
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location") or ""
-                if not loc:
-                    raise ValueError("Remote server returned an empty redirect.")
-                next_url = str(resp.url.join(loc))
-                current_url = normalize_external_skill_url(next_url)
-                continue
+            ) as resp:
+                # Defense against DNS-rebinding TOCTOU: verify connected socket peer IP is public
+                net_stream = resp.extensions.get("network_stream") if hasattr(resp, "extensions") else None
+                if net_stream is not None and hasattr(net_stream, "get_extra_info"):
+                    peer = net_stream.get_extra_info("peername")
+                    if isinstance(peer, tuple) and peer:
+                        try:
+                            peer_ip = ipaddress.ip_address(str(peer[0]).split("%", 1)[0])
+                        except ValueError:
+                            peer_ip = None
+                        if peer_ip is not None:
+                            _check_ip_allowed(peer_ip, allow_local=False)
 
-            if resp.status_code != 200:
-                raise ValueError(f"Failed to download SKILL.md (HTTP {resp.status_code}).")
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location") or ""
+                    if not loc:
+                        raise ValueError("Remote server returned an empty redirect.")
+                    next_url = str(resp.url.join(loc))
+                    current_url = normalize_external_skill_url(next_url)
+                    validate_outbound_url(current_url, allow_local=False, require_dns=True)
+                    continue
 
-            raw_bytes = resp.content
-            if len(raw_bytes) > max_bytes:
-                raise ValueError(
-                    f"External SKILL.md exceeds maximum size ({max_bytes // 1024} KB)."
-                )
-            if b"\x00" in raw_bytes:
-                raise ValueError("Binary files cannot be imported as SKILL.md.")
+                if resp.status_code != 200:
+                    raise ValueError(f"Failed to download SKILL.md (HTTP {resp.status_code}).")
 
-            try:
-                text = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ValueError("External SKILL.md must be valid UTF-8 text.") from exc
+                cl_header = resp.headers.get("content-length")
+                if cl_header and cl_header.isdigit() and int(cl_header) > max_bytes:
+                    raise ValueError(
+                        f"External SKILL.md exceeds maximum size ({max_bytes // 1024} KB)."
+                    )
 
-            return current_url, text
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes(chunk_size=16384):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(
+                            f"External SKILL.md exceeds maximum size ({max_bytes // 1024} KB)."
+                        )
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+
+                if b"\x00" in raw_bytes:
+                    raise ValueError("Binary files cannot be imported as SKILL.md.")
+
+                try:
+                    text = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ValueError("External SKILL.md must be valid UTF-8 text.") from exc
+
+                return current_url, text
 
     raise ValueError("Too many HTTP redirects while fetching SKILL.md.")
 

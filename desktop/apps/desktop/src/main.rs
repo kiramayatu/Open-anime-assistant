@@ -295,6 +295,11 @@ fn position_bubble_above_pet(app: &AppHandle) {
 }
 
 pub(crate) fn ensure_bubble_window(app: &AppHandle, show_and_focus: bool) -> tauri::Result<()> {
+    let live_hidden = app
+        .try_state::<AppState>()
+        .map(|s| s.live_mode_hidden.load(Ordering::SeqCst))
+        .unwrap_or(false);
+    let show_and_focus = show_and_focus && !live_hidden;
     if let Some(win) = app.get_webview_window("bubble") {
         position_bubble_above_pet(app);
         if show_and_focus {
@@ -352,6 +357,11 @@ fn bubble_toggle(app: AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 fn bubble_open(app: AppHandle) -> Result<(), String> {
+    if let Some(state) = app.try_state::<AppState>() {
+        if state.live_mode_hidden.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+    }
     if let Some(win) = app.get_webview_window("bubble") {
         if win.is_visible().unwrap_or(false) {
             return Ok(());
@@ -1690,6 +1700,23 @@ fn studio_open(app: AppHandle, state: State<'_, AppState>) -> Result<(), String>
 }
 
 #[tauri::command]
+fn command_check_installed(
+    target: oa_os::launcher::LaunchTargetSpec,
+) -> oa_os::launcher::AppInstallCheck {
+    oa_os::launcher::check_app_installed(&target)
+}
+
+#[tauri::command]
+fn command_execute_local(
+    action_type: String,
+    target: oa_os::launcher::LaunchTargetSpec,
+    name: Option<String>,
+) -> oa_os::launcher::LocalExecResult {
+    let label = name.unwrap_or_else(|| "Application".to_string());
+    oa_os::launcher::execute_local_command(action_type.trim(), &target, label.trim())
+}
+
+#[tauri::command]
 fn settings_open(app: AppHandle) -> Result<(), String> {
     open_settings_window(&app).map_err(|e| e.to_string())
 }
@@ -2379,7 +2406,8 @@ fn spawn_background_scheduler(app: AppHandle) {
                                     );
                                 }
 
-                                if sr.proactive_comment && changed {
+                                let live_hidden = state.live_mode_hidden.load(Ordering::SeqCst);
+                                if sr.proactive_comment && changed && !live_hidden {
                                     let _ = ensure_bubble_window(&app, false);
                                     let safe_title = sanitize_prompt_metadata(&win_info.title, 120);
                                     let media_note = now_playing
@@ -2412,7 +2440,7 @@ fn spawn_background_scheduler(app: AppHandle) {
                                 tracing::warn!("Scheduled screen capture failed: {err}");
                             }
                         }
-                    } else if sr.proactive_comment && last_run.is_some() {
+                    } else if sr.proactive_comment && last_run.is_some() && !state.live_mode_hidden.load(Ordering::SeqCst) {
                         // Proactive speaking without screenshots: trigger ai-speak-signal (with optional Now Playing)
                         let _ = ensure_bubble_window(&app, false);
                         let win_info = tokio::task::spawn_blocking(read_active_window)
@@ -2442,7 +2470,8 @@ fn spawn_background_scheduler(app: AppHandle) {
             {
                 let cfg_break = state.settings.lock().unwrap().companion.break_reminder_minutes;
                 let stealth_on = state.stealth.lock().unwrap().is_effectively_paused();
-                if cfg_break > 0 && !stealth_on {
+                let live_hidden = state.live_mode_hidden.load(Ordering::SeqCst);
+                if cfg_break > 0 && !stealth_on && !live_hidden {
                     let idle_s = tokio::task::spawn_blocking(os_idle_seconds)
                         .await
                         .unwrap_or(0);
@@ -2887,6 +2916,8 @@ fn main() {
             bubble_open,
             bubble_close,
             studio_open,
+            command_check_installed,
+            command_execute_local,
             settings_open,
             app_quit,
         ])

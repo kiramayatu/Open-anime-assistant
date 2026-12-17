@@ -30,7 +30,9 @@ def _check_ip_allowed(
         raise ValueError(f"Outbound URL host resolves to non-public IP ({ip}).")
 
 
-def validate_outbound_url(url: str, *, allow_local: bool = True) -> str:
+def validate_outbound_url(
+    url: str, *, allow_local: bool = True, require_dns: bool = False
+) -> str:
     """Validate an outbound HTTP(S) URL and block SSRF link-local/metadata targets.
 
     By default ``allow_local=True`` permits loopback (Ollama/local TTS) and private
@@ -79,9 +81,14 @@ def validate_outbound_url(url: str, *, allow_local: bool = True) -> str:
             _check_ip_allowed(resolved_ip, allow_local=allow_local)
     except ValueError:
         raise
-    except OSError:
-        # DNS may be unavailable in offline/dev environments; literal checks already passed.
-        pass
+    except OSError as exc:
+        if require_dns:
+            raise ValueError(
+                f"Could not resolve external URL host '{host}' via DNS."
+            ) from exc
+        # DNS may be unavailable in offline/sandboxed environments; literal IP /
+        # metadata hostname checks already passed, and live HTTP callers enforce
+        # require_dns=True plus connected peer-IP verification.
 
     return cleaned
 

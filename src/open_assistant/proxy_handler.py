@@ -121,6 +121,15 @@ class ProxyHandler:
         Args:
             websocket: The client's WebSocket connection
         """
+        import time as _time
+        from .utils.rate_limit import get_rate_limit_state
+
+        rl_state = get_rate_limit_state()
+        ws_ip = (websocket.client.host if websocket.client else "") or "unknown"
+        if rl_state.check_lockout(ws_ip, _time.monotonic()) > 0:
+            await websocket.close(code=1013)
+            return
+
         await websocket.accept()
 
         # Handle client authentication (fail closed; an empty API key never disables auth)
@@ -144,12 +153,12 @@ class ProxyHandler:
             if not supplied_api_key or not secrets.compare_digest(
                 supplied_api_key, expected_api_key
             ):
-                logger.warning("Proxy client authentication failed")
+                rl_state.record_auth_failure(ws_ip, "/proxy-ws", _time.monotonic())
                 await websocket.close(code=1008)
                 return
             logger.info("Proxy client authenticated successfully")
         except asyncio.TimeoutError:
-            logger.warning("Proxy client authentication timed out")
+            rl_state.record_auth_failure(ws_ip, "/proxy-ws", _time.monotonic())
             await websocket.close(code=1008)
             return
         except Exception as e:

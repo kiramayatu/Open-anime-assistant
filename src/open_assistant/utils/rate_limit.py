@@ -19,6 +19,7 @@ _EXPENSIVE_PATH_PREFIXES = (
     "/api/translate/region",
     "/api/analyze/document",
     "/api/models/upload",
+    "/api/skills/external/",
 )
 
 _API_PATH_PREFIXES = (
@@ -149,8 +150,14 @@ def _classify_bucket(path: str, state: RateLimitState) -> tuple[str, int] | None
         return None
     if path == "/api/proactive/speak":
         return ("webhook", state.webhook_limit)
-    if path.startswith(_EXPENSIVE_PATH_PREFIXES) or (
-        path.startswith("/workspaces/") and path.endswith("/upload")
+    if (
+        path.startswith(_EXPENSIVE_PATH_PREFIXES)
+        or (path.startswith("/workspaces/") and path.endswith("/upload"))
+        or (path.startswith("/api/resources/") and path.endswith(("/install", "/uninstall")))
+        or (
+            path.startswith("/api/manga/")
+            and path.endswith(("/retranslate", "/verify", "/ocr-box", "/romanize", "/upload"))
+        )
     ):
         return ("expensive", state.expensive_limit)
     if path.startswith(_API_PATH_PREFIXES):

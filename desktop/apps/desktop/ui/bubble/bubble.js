@@ -46,6 +46,7 @@ const state = {
   liveWatch: false,
   liveStream: null,
   liveVideo: null,
+  customCommandsById: {},
 };
 
 function applySettings(settings) {
@@ -223,8 +224,12 @@ function connectWs() {
           ws.send(JSON.stringify({ type: "auth", api_key: state.apiKey }));
         } catch (_) {}
       }
+      try {
+        ws.send(JSON.stringify({ type: "register-client-role", role: "desktop_companion" }));
+      } catch (_) {}
       connDot.className = "dot online";
       connDot.title = "Connected";
+      syncCustomCommandsCache();
       if (state.pendingProactiveMsg) {
         const queued = state.pendingProactiveMsg;
         state.pendingProactiveMsg = null;
@@ -254,6 +259,7 @@ function connectWs() {
         return;
       }
       if (msg.type === "audio") {
+        if (state.liveModeMuted) return;
         state.lastStreamAt = Date.now();
         const text = msg.display_text?.text || "";
         if (text) {
@@ -269,7 +275,7 @@ function connectWs() {
             }
             bubbleMessages.scrollTop = bubbleMessages.scrollHeight;
           }
-          if (state.settings?.bubble?.autoOpenOnReminder !== false && document.hidden) {
+          if (state.settings?.bubble?.autoOpenOnReminder !== false && document.hidden && !state.liveModeMuted) {
             invoke?.("bubble_open");
           }
         }
@@ -277,6 +283,16 @@ function connectWs() {
           state.audioQueue.push(msg.audio);
           playNextAudio();
         }
+      } else if (msg.type === "web-command-open-url" && msg.url) {
+        invoke?.("command_execute_local", {
+          actionType: "open_url",
+          target: { url: String(msg.url) },
+          name: "Web Link",
+        }).catch(() => {});
+      } else if (msg.type === "custom-commands-updated") {
+        syncCustomCommandsCache();
+      } else if (msg.type === "desktop-command-exec" && msg.command_id) {
+        handleDesktopCommandExec(msg);
       } else if (msg.type === "desktop-mode-switch") {
         if (msg.mode === "desktop") {
           state.liveModeMuted = false;
@@ -289,6 +305,7 @@ function connectWs() {
           appendMessage("system", "🌐 Live Mode active in Web Studio — desktop pet hidden & voice paused.", { skipPersist: true });
         }
       } else if (msg.type === "full-text" && msg.text && msg.text !== "Connection established") {
+        if (state.liveModeMuted) return;
         state.lastStreamAt = Date.now();
         if (!state.streamingEl) appendMessage("assistant", msg.text);
       } else if (msg.type === "control" && msg.text === "conversation-chain-end") {
@@ -800,6 +817,54 @@ function handleSlashCommand(raw) {
     return true;
   }
   return false;
+}
+
+async function syncCustomCommandsCache() {
+  try {
+    const data = await brainApiRequest("/api/commands", "GET");
+    const map = {};
+    for (const c of Array.isArray(data?.commands) ? data.commands : []) {
+      if (c && c.id) map[c.id] = c;
+    }
+    state.customCommandsById = map;
+  } catch (_) {}
+}
+
+async function handleDesktopCommandExec(msg) {
+  const cmdId = String(msg.command_id || "").trim();
+  if (!cmdId) return;
+  let cmd = state.customCommandsById[cmdId];
+  if (!cmd) {
+    await syncCustomCommandsCache();
+    cmd = state.customCommandsById[cmdId];
+  }
+  if (!cmd || !cmd.enabled) return;
+
+  if (cmd.action_type === "assistant_action") {
+    const slash = String(cmd.target?.slash_command || msg.slash_command || "").trim();
+    if (slash.startsWith("/")) {
+      handleSlashCommand(slash);
+    }
+    return;
+  }
+
+  if (!invoke) return;
+  try {
+    const res = await invoke("command_execute_local", {
+      actionType: cmd.action_type,
+      target: cmd.target || {},
+      name: cmd.name || cmd.id,
+    });
+    if (res && res.installed === false) {
+      appendMessage("system", `⚠ ${cmd.name || cmd.id} is not installed on this computer.`, {
+        skipPersist: true,
+      });
+    } else if (res && !res.ok && res.message) {
+      appendMessage("system", `⚠ ${res.message}`, { skipPersist: true });
+    }
+  } catch (err) {
+    appendMessage("system", `⚠ Command failed: ${err}`, { skipPersist: true });
+  }
 }
 
 async function brainApiRequest(path, method = "GET", body = null) {
@@ -1505,8 +1570,14 @@ async function init() {
       }
     });
     listen("desktop:trigger-screen-capture", () => triggerScreenCapture(null));
-    listen("desktop:screen-captured", (ev) => sendScreenPayloadToWs(ev.payload));
-    listen("desktop:proactive-speak", (ev) => sendProactiveSpeakToWs(ev.payload));
+    listen("desktop:screen-captured", (ev) => {
+      if (state.liveModeMuted && ev.payload?.scheduled) return;
+      sendScreenPayloadToWs(ev.payload);
+    });
+    listen("desktop:proactive-speak", (ev) => {
+      if (state.liveModeMuted) return;
+      sendProactiveSpeakToWs(ev.payload);
+    });
     listen("desktop:ptt-start", () => startPushToTalk());
     listen("desktop:ptt-stop", () => stopPushToTalk());
     listen("desktop:region-translating", (ev) => {
@@ -1516,6 +1587,7 @@ async function init() {
     listen("desktop:region-translated", (ev) => renderRegionTranslation(ev.payload));
     listen("desktop:clipboard-ask", (ev) => handleClipboardAskPayload(ev.payload));
     listen("desktop:daily-greeting", (ev) => {
+      if (state.liveModeMuted) return;
       const txt = ev.payload?.text;
       if (!txt) return;
       appendMessage("assistant", `✨ ${txt}`);
@@ -1563,6 +1635,7 @@ async function init() {
       if (txt && invoke) invoke("pet_speak_reaction", { text: txt }).catch(() => {});
     });
     listen("desktop:break-reminder", (ev) => {
+      if (state.liveModeMuted) return;
       const mins = ev.payload?.minutes || 50;
       appendMessage(
         "assistant",

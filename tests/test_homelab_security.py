@@ -46,6 +46,14 @@ class TestSSRFValidation(unittest.TestCase):
             validate_outbound_url("https://api.openai.com/v1", allow_local=True),
             "https://api.openai.com/v1",
         )
+        # SEC-03: External fetch validation fails closed when require_dns=True and DNS fails
+        with patch("src.open_assistant.utils.net_safety.socket.getaddrinfo", side_effect=OSError("DNS down")):
+            with self.assertRaises(ValueError):
+                validate_outbound_url(
+                    "https://unresolvable.invalid/SKILL.md",
+                    allow_local=False,
+                    require_dns=True,
+                )
 
 
 class TestRateLimitAndAuthLockout(unittest.TestCase):
@@ -200,6 +208,18 @@ class TestHomelabSecurityEndpoints(unittest.TestCase):
                 )
             self.assertEqual(r_ok.status_code, 200)
             self.assertTrue(r_ok.json()["ok"])
+
+    def test_websocket_failed_auth_records_rate_limit_failures(self):
+        from src.open_assistant.utils.rate_limit import get_rate_limit_state
+        from starlette.websockets import WebSocketDisconnect
+
+        rl = get_rate_limit_state()
+        before_401 = rl.total_401
+        client, _ = self._make_client("olv_ws_real_secret")
+        with self.assertRaises(WebSocketDisconnect):
+            with client.websocket_connect("/client-ws?api_key=wrong_key") as ws:
+                ws.receive_text()
+        self.assertEqual(rl.total_401, before_401 + 1)
 
 
 class TestLogRedactionPattern(unittest.TestCase):

@@ -379,6 +379,220 @@ def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
             "download_url": DESKTOP_RELEASE_URL,
         }
 
+    # ------------------------------------------------------------------
+    # Cross-Platform Custom Voice & Action Commands API
+    # ------------------------------------------------------------------
+    def _is_loopback_request(req: Request) -> bool:
+        host = (req.client.host if req.client else "") or ""
+        return host in {"127.0.0.1", "::1", "localhost"}
+
+    @router.get("/api/commands", dependencies=[Depends(_verify_proactive_api_key)])
+    async def list_custom_commands(request: Request):
+        """List all configured voice/action commands with live OS installation status."""
+        from .commands import check_command_availability, get_custom_command_store
+
+        is_loopback = _is_loopback_request(request)
+        store = get_custom_command_store()
+        cmds = store.list_commands()
+        enriched = []
+        for c in cmds:
+            avail = await asyncio.to_thread(check_command_availability, c)
+            if not is_loopback:
+                avail = {**avail, "resolved_path": None}
+            enriched.append({**c.model_dump(mode="json"), "availability": avail})
+        return {"ok": True, "commands": enriched}
+
+    @router.post("/api/commands", dependencies=[Depends(_verify_proactive_api_key)])
+    async def create_custom_command(request: Request):
+        from pydantic import ValidationError
+        from .commands import ActionType, check_command_availability
+        from .commands.store import CustomCommandCreate, get_custom_command_store
+
+        is_loopback = _is_loopback_request(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        try:
+            payload = CustomCommandCreate.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if payload.action_type is ActionType.LAUNCH_APP and not is_loopback:
+            logger.warning("[SECURITY] Blocked non-loopback creation of launch_app command")
+            raise HTTPException(
+                status_code=403,
+                detail="Creating 'launch_app' desktop executable commands is restricted to localhost.",
+            )
+
+        try:
+            created = get_custom_command_store().create(payload)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        avail = await asyncio.to_thread(check_command_availability, created)
+        if not is_loopback:
+            avail = {**avail, "resolved_path": None}
+        await _broadcast_commands_updated()
+        return {"ok": True, "command": {**created.model_dump(mode="json"), "availability": avail}}
+
+    @router.put("/api/commands/{command_id}", dependencies=[Depends(_verify_proactive_api_key)])
+    async def update_custom_command(command_id: str, request: Request):
+        from pydantic import ValidationError
+        from .commands import ActionType, check_command_availability
+        from .commands.store import CustomCommandUpdate, get_custom_command_store
+
+        is_loopback = _is_loopback_request(request)
+        store = get_custom_command_store()
+        existing = store.get(command_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Command not found")
+
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        try:
+            patch = CustomCommandUpdate.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if not is_loopback:
+            touches_exec_target = (
+                patch.action_type is ActionType.LAUNCH_APP
+                or (
+                    existing.action_type is ActionType.LAUNCH_APP
+                    and (patch.target is not None or patch.allow_from_web is not None)
+                )
+            )
+            if touches_exec_target:
+                logger.warning(f"[SECURITY] Blocked non-loopback modification of launch_app command '{command_id}'")
+                raise HTTPException(
+                    status_code=403,
+                    detail="Modifying 'launch_app' executable targets is restricted to localhost.",
+                )
+
+        try:
+            updated = store.update(command_id, patch)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Command not found") from exc
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        avail = await asyncio.to_thread(check_command_availability, updated)
+        if not is_loopback:
+            avail = {**avail, "resolved_path": None}
+        await _broadcast_commands_updated()
+        return {"ok": True, "command": {**updated.model_dump(mode="json"), "availability": avail}}
+
+    @router.delete("/api/commands/{command_id}", dependencies=[Depends(_verify_proactive_api_key)])
+    async def delete_custom_command(command_id: str, request: Request):
+        from .commands import ActionType
+        from .commands.store import get_custom_command_store
+
+        store = get_custom_command_store()
+        existing = store.get(command_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Command not found")
+        if not _is_loopback_request(request) and existing.action_type is ActionType.LAUNCH_APP:
+            raise HTTPException(
+                status_code=403,
+                detail="Deleting 'launch_app' desktop commands is restricted to localhost.",
+            )
+        if not store.delete(command_id):
+            raise HTTPException(status_code=404, detail="Command not found")
+        await _broadcast_commands_updated()
+        return {"ok": True, "deleted": command_id}
+
+    async def _broadcast_commands_updated() -> None:
+        payload = {"type": "custom-commands-updated"}
+        for _, ws in list(ws_handler.client_connections.items()):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                pass
+
+    @router.post("/api/commands/{command_id}/test", dependencies=[Depends(_verify_proactive_api_key)])
+    async def test_custom_command(command_id: str, request: Request):
+        """Test-execute a saved custom command (checks install status first)."""
+        from .commands import ActionType, build_resolved_url, execute_command_locally
+        from .commands.executor import format_spoken_reply
+        from .commands.store import get_custom_command_store
+
+        cmd = get_custom_command_store().get(command_id)
+        if cmd is None:
+            raise HTTPException(status_code=404, detail="Command not found")
+
+        is_loopback = _is_loopback_request(request)
+        if not is_loopback and not cmd.allow_from_web:
+            raise HTTPException(
+                status_code=403,
+                detail="This command is restricted to local desktop access.",
+            )
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        query = str((body or {}).get("query") or "lofi beats").strip()[:200]
+
+        if cmd.action_type is ActionType.OPEN_URL:
+            try:
+                resolved_url = build_resolved_url(cmd.target.url, query=query)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return {
+                "ok": True,
+                "installed": True,
+                "action_type": cmd.action_type.value,
+                "resolved_url": resolved_url,
+                "spoken_reply": format_spoken_reply(cmd, query=query),
+            }
+
+        companion_sockets = [
+            ws_handler.client_connections[uid]
+            for uid in list(ws_handler.companion_client_uids)
+            if uid in ws_handler.client_connections
+        ]
+
+        if companion_sockets:
+            exec_msg = {
+                "type": "desktop-command-exec",
+                "command_id": cmd.id,
+                "query": query,
+            }
+            delivered = 0
+            for ws in companion_sockets:
+                try:
+                    await ws.send_json(exec_msg)
+                    delivered += 1
+                except Exception:
+                    pass
+            if delivered > 0:
+                return {
+                    "ok": True,
+                    "installed": True,
+                    "dispatched_to_companion": True,
+                    "action_type": cmd.action_type.value,
+                    "spoken_reply": format_spoken_reply(cmd, query=query),
+                }
+
+        if not is_loopback:
+            return {
+                "ok": False,
+                "installed": False,
+                "action_type": cmd.action_type.value,
+                "spoken_reply": "No Desktop Companion is connected to run this desktop action.",
+            }
+
+        res = await asyncio.to_thread(execute_command_locally, cmd, query=query)
+        return {
+            "ok": res.ok,
+            "installed": res.installed,
+            "action_type": cmd.action_type.value,
+            "resolved_path": res.resolved_path,
+            "spoken_reply": res.spoken_reply,
+            "error": res.error,
+        }
+
     @router.post("/api/desktop/companion/mode", dependencies=[Depends(_verify_proactive_api_key)])
     async def desktop_companion_set_mode(request: Request):
         """Switch synchronized mode between Web Studio ('live') and Desktop Companion ('desktop')."""
@@ -459,6 +673,15 @@ def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
     @router.websocket("/client-ws")
     async def websocket_endpoint(websocket: WebSocket):
         """WebSocket endpoint for client connections"""
+        import time as _time
+        from .utils.rate_limit import get_rate_limit_state
+
+        rl_state = get_rate_limit_state()
+        ws_ip = (websocket.client.host if websocket.client else "") or "unknown"
+        if rl_state.check_lockout(ws_ip, _time.monotonic()) > 0:
+            await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+            return
+
         if len(ws_handler.client_connections) >= MAX_CLIENT_CONNECTIONS:
             await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
             return
@@ -484,12 +707,12 @@ def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
                 supplied_api_key = _normalize_api_key(auth_msg.get("api_key")) if auth_msg.get("type") == "auth" else None
 
             if not supplied_api_key or not secrets.compare_digest(supplied_api_key, expected_api_key):
-                logger.warning("WebSocket authentication failed")
+                rl_state.record_auth_failure(ws_ip, "/client-ws", _time.monotonic())
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
             logger.info("WebSocket authenticated successfully")
         except asyncio.TimeoutError:
-            logger.warning("WebSocket authentication timed out")
+            rl_state.record_auth_failure(ws_ip, "/client-ws", _time.monotonic())
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
         except WebSocketDisconnect:
@@ -1355,6 +1578,25 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
                     ocr_used=True,
                 )
 
+                try:
+                    from .artifacts.manga_project import MangaProjectStore, build_project
+
+                    MangaProjectStore(workspace_manager.root_dir).save(
+                        build_project(
+                            workspace_id=ws.workspace_id,
+                            source_artifact_id=artifact_id,
+                            translated_artifact_id=img_art.artifact_id,
+                            source_filename=art.name,
+                            translated_filename=out_img_name,
+                            target_language=target_language,
+                            image_bytes=img_bytes,
+                            boxes=boxes,
+                            translations=translations,
+                        )
+                    )
+                except Exception as proj_exc:
+                    logger.warning(f"Could not save manga studio project: {proj_exc}")
+
                 use_zip = should_bundle_as_zip(image_count=1, max_image_height=img_height) or is_long_strip
                 zip_art_id = None
                 if use_zip:
@@ -1572,6 +1814,25 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
                         ocr_used=True,
                     )
 
+                    try:
+                        from .artifacts.manga_project import MangaProjectStore, build_project
+
+                        MangaProjectStore(workspace_manager.root_dir).save(
+                            build_project(
+                                workspace_id=ws.workspace_id,
+                                source_artifact_id=art_id,
+                                translated_artifact_id=img_art.artifact_id,
+                                source_filename=art.name,
+                                translated_filename=out_img_name,
+                                target_language=target_language,
+                                image_bytes=img_bytes,
+                                boxes=boxes,
+                                translations=translations,
+                            )
+                        )
+                    except Exception as proj_exc:
+                        logger.warning(f"Could not save manga studio project: {proj_exc}")
+
                     translated_pages_for_zip.append((f"{idx:02d}_{out_img_name}", translated_webp))
                     combined_transcript_parts.append(f"## Page {idx}: {art.name}\n\n{transcript_md}")
                     total_bubbles += len(boxes)
@@ -1671,7 +1932,7 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
             artifact_manager.close()
             workspace_manager.close()
 
-    def _resolve_artifact_text(
+    async def _resolve_artifact_text(
         kstore: AssistantKnowledgeStore,
         artifact_manager: ArtifactManager,
         workspace_manager: WorkspaceManager,
@@ -1693,10 +1954,10 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
                 }:
                     return art.name, fpath.read_text(encoding="utf-8", errors="replace")[:24000]
                 try:
-                    from .artifacts.document_ocr import extract_document
+                    from .agent.document_ocr import extract_document
 
-                    ext_res = extract_document(fpath.read_bytes(), art.name, ocr_mode="auto")
-                    return art.name, ext_res.text
+                    ext_res = await extract_document(fpath.read_bytes(), art.name, ocr_mode="auto")
+                    return art.name, ext_res.text or ""
                 except Exception:
                     return art.name, ""
         return "", ""
@@ -1707,6 +1968,7 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
             extract_distilled_skills_heuristic,
             has_unsafe_directive,
         )
+        from .artifacts.skill_importer import scan_skill_content
 
         body = await _read_json_object(request)
         title = str(body.get("title") or "").strip()
@@ -1723,7 +1985,7 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
         try:
             with AssistantKnowledgeStore(workspace_manager.root_dir) as kstore:
                 if source_artifact_id and not content:
-                    fname, doc_text = _resolve_artifact_text(
+                    fname, doc_text = await _resolve_artifact_text(
                         kstore, artifact_manager, workspace_manager, str(source_artifact_id)
                     )
                     if not doc_text or not doc_text.strip():
@@ -1748,6 +2010,15 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
                     if has_unsafe_directive(f"{title}\n{content}"):
                         trigger_mode = "pending_review"
                         enabled = False
+
+                scan = scan_skill_content(title, str(body.get("summary") or ""), content)
+                if scan.verdict == "blocked":
+                    logger.warning(f"[SECURITY] Blocked unsafe skill creation '{title}': {scan.summary_message}")
+                    raise HTTPException(
+                        status_code=400,
+                        detail={"message": scan.summary_message, "scan": scan.to_dict()},
+                    )
+
                 try:
                     skill, dedup_status = kstore.create_skill_smart(
                         title=title,
@@ -1790,7 +2061,7 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
         try:
             with AssistantKnowledgeStore(workspace_manager.root_dir) as kstore:
                 if source_artifact_id and not raw_text:
-                    fname, doc_text = _resolve_artifact_text(
+                    fname, doc_text = await _resolve_artifact_text(
                         kstore, artifact_manager, workspace_manager, str(source_artifact_id)
                     )
                     filename = fname or filename
@@ -1967,7 +2238,21 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
 
     @router.patch("/api/skills/{skill_id}", dependencies=[Depends(verify_api_key)])
     async def update_assistant_skill(skill_id: str, request: Request):
+        from .artifacts.skill_importer import scan_skill_content
+
         body = await _read_json_object(request)
+        if any(k in body for k in ("title", "summary", "content")):
+            scan = scan_skill_content(
+                str(body.get("title") or ""),
+                str(body.get("summary") or ""),
+                str(body.get("content") or ""),
+            )
+            if scan.verdict == "blocked":
+                logger.warning(f"[SECURITY] Blocked unsafe skill update on '{skill_id}': {scan.summary_message}")
+                raise HTTPException(
+                    status_code=400,
+                    detail={"message": scan.summary_message, "scan": scan.to_dict()},
+                )
         workspace_manager, artifact_manager = _artifact_managers()
         try:
             with AssistantKnowledgeStore(workspace_manager.root_dir) as kstore:
@@ -2199,8 +2484,17 @@ def init_artifact_download_routes(default_context_cache: ServiceContext) -> APIR
     @router.post("/api/brain/import", dependencies=[Depends(verify_api_key)])
     async def import_brain_backup(request: Request):
         from .artifacts.memory_store import PersonalMemoryStore
+        from .artifacts.skill_importer import scan_skill_content
 
         body = await _read_json_object(request)
+        if isinstance(body.get("skills_markdown"), str) and body["skills_markdown"].strip():
+            scan = scan_skill_content("Imported Brain Backup Skills", "", body["skills_markdown"])
+            if scan.verdict == "blocked":
+                logger.warning(f"[SECURITY] Blocked unsafe skills_markdown in /api/brain/import: {scan.summary_message}")
+                raise HTTPException(
+                    status_code=400,
+                    detail={"message": scan.summary_message, "scan": scan.to_dict()},
+                )
         workspace_manager, artifact_manager = _artifact_managers()
         try:
             mem_res = {"created": 0, "updated": 0, "skipped": 0}
@@ -2412,7 +2706,16 @@ def init_webtool_routes(default_context_cache: ServiceContext) -> APIRouter:
     @router.websocket("/tts-ws")
     async def tts_endpoint(websocket: WebSocket):
         """WebSocket endpoint for TTS generation"""
+        import time as _time
+        from .utils.rate_limit import get_rate_limit_state
+
         nonlocal tts_connections
+        rl_state = get_rate_limit_state()
+        ws_ip = (websocket.client.host if websocket.client else "") or "unknown"
+        if rl_state.check_lockout(ws_ip, _time.monotonic()) > 0:
+            await websocket.close(code=1013)
+            return
+
         await websocket.accept()
 
         # Handle authentication (fail closed; an empty API key never disables auth)
@@ -2432,12 +2735,12 @@ def init_webtool_routes(default_context_cache: ServiceContext) -> APIRouter:
                 supplied_api_key = _normalize_api_key(auth_msg.get("api_key")) if auth_msg.get("type") == "auth" else None
 
             if not supplied_api_key or not secrets.compare_digest(supplied_api_key, expected_api_key):
-                logger.warning("TTS WebSocket authentication failed")
+                rl_state.record_auth_failure(ws_ip, "/tts-ws", _time.monotonic())
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
             logger.info("TTS WebSocket authenticated successfully")
         except asyncio.TimeoutError:
-            logger.warning("TTS WebSocket authentication timed out")
+            rl_state.record_auth_failure(ws_ip, "/tts-ws", _time.monotonic())
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
         except Exception as e:
@@ -2526,7 +2829,7 @@ def init_webtool_routes(default_context_cache: ServiceContext) -> APIRouter:
 
                 except Exception as e:
                     logger.error(f"Error generating TTS: {e}")
-                    await websocket.send_json({"status": "error", "message": str(e)})
+                    await websocket.send_json({"status": "error", "message": "TTS generation failed."})
 
         except WebSocketDisconnect:
             logger.info("TTS WebSocket client disconnected")
@@ -2686,7 +2989,7 @@ def init_webtool_routes(default_context_cache: ServiceContext) -> APIRouter:
             return FileResponse(cached_dst, media_type=mime)
         except Exception as e:
             logger.warning(f"Desktop reaction TTS failed: {e}")
-            raise HTTPException(status_code=500, detail=f"TTS generation failed: {e}")
+            raise HTTPException(status_code=500, detail="TTS generation failed.")
 
     @router.post("/api/translate/region")
     async def translate_screen_region(
@@ -2769,7 +3072,7 @@ def init_webtool_routes(default_context_cache: ServiceContext) -> APIRouter:
             raise HTTPException(status_code=504, detail="Vision translation timed out after 90s")
         except Exception as e:
             logger.warning(f"Region translation vision call failed: {e}")
-            raise HTTPException(status_code=502, detail=f"Vision translation failed: {e}")
+            raise HTTPException(status_code=502, detail="Vision translation failed.")
         # Strip optional markdown code fences
         cleaned = full_text
         if cleaned.startswith("```"):
@@ -2986,7 +3289,7 @@ def init_webtool_routes(default_context_cache: ServiceContext) -> APIRouter:
             raise HTTPException(status_code=504, detail="ASR transcription timed out")
         except Exception as e:
             logger.warning(f"Audio subtitle ASR failed: {e}")
-            raise HTTPException(status_code=502, detail=f"ASR failed: {e}")
+            raise HTTPException(status_code=502, detail="ASR transcription failed.")
 
         transcript = transcript[:1200].strip()
         # Ignore blank or punctuation-only ASR hallucinations

@@ -29,6 +29,7 @@ async def handle_conversation_trigger(
     current_conversation_tasks: Dict[str, Optional[asyncio.Task]],
     broadcast_to_group: Callable,
     on_history_updated: Optional[Callable] = None,
+    companion_client_uids: Optional[set[str]] = None,
 ) -> None:
     """Handle triggers that start a conversation"""
     metadata = None
@@ -102,6 +103,8 @@ async def handle_conversation_trigger(
             )
     else:
         # Use client_uid as task key for individual conversations
+        client_host = (websocket.client.host if websocket.client else "") or ""
+        is_loopback = client_host in {"127.0.0.1", "::1", "localhost"}
         current_conversation_tasks[client_uid] = asyncio.create_task(
             process_single_conversation(
                 context=context,
@@ -112,6 +115,9 @@ async def handle_conversation_trigger(
                 session_emoji=session_emoji,
                 metadata=metadata,
                 on_history_updated=on_history_updated,
+                client_connections=client_connections,
+                is_loopback_client=is_loopback,
+                companion_client_uids=companion_client_uids,
             )
         )
 

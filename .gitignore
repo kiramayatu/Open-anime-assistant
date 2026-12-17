@@ -97,10 +97,16 @@ conf (copy).yaml
 tmp/
 private/
 mcp_servers.json
+.custom_commands.json
+.resource_modules.json
+.manga_projects/
 
 .vscode/
 .ruff_cache/
 .pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 .letta/settings.local.json
 
 .agents/
@@ -109,6 +115,7 @@ generated_files/
 backups/
 certs/
 data/
+data/manga_fonts/
 n8n_data/
 desktop/target/
 desktop/assets/sprites/*/
@@ -118,6 +125,10 @@ desktop/assets/sprites/walk_base_512.png
 desktop/assets/sprites/*.gif
 *.deb
 *.AppImage
+*.msi
+*.dmg
+*.rpm
+*.log
 .cache/
 *.bak
 *.swp
