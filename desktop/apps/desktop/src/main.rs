@@ -39,10 +39,11 @@ use oa_pet::walker::{WalkerState, WorkArea};
 use oa_settings::{AlarmEntry, DesktopSettings, SettingsStore};
 use serde::Serialize;
 use snip_watch::{
-    pin_last_region_watch, pin_watch_status, set_pin_watch_paused, snip_cancel,
-    snip_get_frozen_screenshot, snip_get_session, start_pin_watch_region, start_region_translate,
-    stop_pin_watch, submit_pin_watch_region, submit_region_translate,
-    trigger_region_translate_internal, trigger_region_translate_internal_with_mode,
+    pin_last_region_watch, pin_watch_list_series, pin_watch_status, set_pin_watch_options,
+    set_pin_watch_paused, set_subtitle_click_through, snip_cancel, snip_get_frozen_screenshot,
+    snip_get_session, start_pin_watch_region, start_region_translate, stop_pin_watch,
+    submit_pin_watch_region, submit_region_translate, trigger_region_translate_internal,
+    trigger_region_translate_internal_with_mode,
 };
 use sprites::{
     build_stored_zip, create_user_sprite_pack, custom_sprite_path, delete_user_sprite_pack,
@@ -56,7 +57,10 @@ use timers_todos::{
     settings_export_backup, settings_import_backup, timer_cancel, timer_list, timer_start,
     todo_add, todo_clear_done, todo_delete, todo_list, todo_toggle,
 };
-use updater::{check_for_updates, get_app_version, open_external_url};
+use updater::{
+    check_for_updates, download_and_verify_update, get_app_version, open_downloads_folder,
+    open_external_url,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,6 +95,8 @@ pub(crate) struct AppState {
     pub(crate) pin_watch_active: Arc<AtomicBool>,
     pub(crate) pin_watch_paused: Arc<AtomicBool>,
     pub(crate) pin_watch_last: Mutex<Option<serde_json::Value>>,
+    pub(crate) pin_watch_series_id: Mutex<String>,
+    pub(crate) pin_watch_romaji: Arc<AtomicBool>,
     pub(crate) audio_sub_gen: Arc<AtomicU64>,
     pub(crate) audio_sub_active: Arc<AtomicBool>,
     pub(crate) audio_sub_paused: Arc<AtomicBool>,
@@ -2817,6 +2823,8 @@ fn main() {
             pin_watch_active: Arc::new(AtomicBool::new(false)),
             pin_watch_paused: Arc::new(AtomicBool::new(false)),
             pin_watch_last: Mutex::new(None),
+            pin_watch_series_id: Mutex::new(String::new()),
+            pin_watch_romaji: Arc::new(AtomicBool::new(true)),
             audio_sub_gen: Arc::new(AtomicU64::new(0)),
             audio_sub_active: Arc::new(AtomicBool::new(false)),
             audio_sub_paused: Arc::new(AtomicBool::new(false)),
@@ -2844,7 +2852,10 @@ fn main() {
             submit_region_translate,
             submit_pin_watch_region,
             pin_last_region_watch,
+            pin_watch_list_series,
+            set_pin_watch_options,
             set_pin_watch_paused,
+            set_subtitle_click_through,
             stop_pin_watch,
             pin_watch_status,
             start_live_audio_subtitles,
@@ -2886,6 +2897,8 @@ fn main() {
             ptt_reset,
             get_app_version,
             check_for_updates,
+            download_and_verify_update,
+            open_downloads_folder,
             open_external_url,
             os_now_playing,
             stealth_status,

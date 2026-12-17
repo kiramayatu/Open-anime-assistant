@@ -156,8 +156,9 @@ def _classify_bucket(path: str, state: RateLimitState) -> tuple[str, int] | None
         or (path.startswith("/api/resources/") and path.endswith(("/install", "/uninstall")))
         or (
             path.startswith("/api/manga/")
-            and path.endswith(("/retranslate", "/verify", "/ocr-box", "/romanize", "/upload"))
+            and path.endswith(("/retranslate", "/verify", "/ocr-box", "/romanize", "/upload", "/export-chapter", "/apply-style"))
         )
+        or (path.startswith("/api/routines/") and path.endswith("/run-now"))
     ):
         return ("expensive", state.expensive_limit)
     if path.startswith(_API_PATH_PREFIXES):

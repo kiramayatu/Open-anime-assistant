@@ -511,6 +511,106 @@ class TestMangaStudioAPI(unittest.TestCase):
                         ["EN"],
                     )
 
+    def test_chapter_mode_series_presets_apply_style_and_exports(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main_llm = _FakeLLM("0: Frieren-sama, let's go!")
+            app, root, ws_id, src_id, trn_id, md_id, fake_mgrs = self._build_env(tmp, main_llm=main_llm)
+            headers = {"Authorization": "Bearer test-secret-key"}
+
+            with patch("src.open_assistant.routes._artifact_managers", side_effect=fake_mgrs):
+                client = TestClient(app)
+
+                # Bootstrap page project first
+                r_proj = client.get(f"/api/manga/projects/{trn_id}", headers=headers)
+                self.assertEqual(r_proj.status_code, 200)
+
+                # 1. Series Glossary CRUD
+                r_sc = client.post(
+                    "/api/manga/series",
+                    headers=headers,
+                    json={"name": "Frieren", "glossary": {"フリーレン": "Frieren-sama", "先生": "Sensei"}},
+                )
+                self.assertEqual(r_sc.status_code, 200)
+                sid = r_sc.json()["series"]["series_id"]
+
+                # Duplicate series name rejected
+                self.assertEqual(
+                    client.post("/api/manga/series", headers=headers, json={"name": "frieren"}).status_code,
+                    422,
+                )
+
+                # Update series glossary
+                r_su = client.put(
+                    f"/api/manga/series/{sid}",
+                    headers=headers,
+                    json={"glossary": {"フリーレン": "Frieren-sama", "先生": "Master"}},
+                )
+                self.assertEqual(r_su.status_code, 200)
+                self.assertEqual(r_su.json()["series"]["glossary"]["先生"], "Master")
+
+                # Re-translate merges series glossary with page glossary (page overrides series)
+                b1_id = r_proj.json()["project"]["bubbles"][0]["id"]
+                r_ret = client.post(
+                    f"/api/manga/projects/{trn_id}/retranslate",
+                    headers=headers,
+                    json={
+                        "series_id": sid,
+                        "glossary": {"先生": "Sensei"},
+                        "bubble_ids": [b1_id],
+                    },
+                )
+                self.assertEqual(r_ret.status_code, 200)
+                sys_prompt = main_llm.calls[-1]["system"]
+                self.assertIn("Frieren-sama", sys_prompt)
+                self.assertIn("Sensei", sys_prompt)
+
+                # 2. Style Presets CRUD (4 built-in + custom create/delete, built-in protected)
+                r_pl = client.get("/api/manga/style-presets", headers=headers)
+                self.assertEqual(r_pl.status_code, 200)
+                self.assertGreaterEqual(len(r_pl.json()["presets"]), 4)
+                self.assertEqual(
+                    client.delete("/api/manga/style-presets/builtin_dialogue", headers=headers).status_code,
+                    400,
+                )
+                r_pc = client.post(
+                    "/api/manga/style-presets",
+                    headers=headers,
+                    json={"name": "Shout", "style": {"font_id": "comic", "uppercase": True, "stroke_width": 3}},
+                )
+                self.assertEqual(r_pc.status_code, 200)
+                pid = r_pc.json()["preset"]["preset_id"]
+                self.assertEqual(client.delete(f"/api/manga/style-presets/{pid}", headers=headers).status_code, 200)
+
+                # 3. Apply style across chapter pages
+                r_as = client.post(
+                    "/api/manga/projects/apply-style",
+                    headers=headers,
+                    json={"project_ids": [trn_id], "style": {"font_id": "serif", "align": "left", "uppercase": True}},
+                )
+                self.assertEqual(r_as.status_code, 200)
+                self.assertEqual(r_as.json()["updated_count"], 1)
+                reloaded = client.get(f"/api/manga/projects/{trn_id}", headers=headers).json()["project"]
+                self.assertEqual(reloaded["bubbles"][0]["style"]["font_id"], "serif")
+                self.assertTrue(reloaded["bubbles"][0]["style"]["uppercase"])
+
+                # 4. Export Chapter as CBZ, ZIP (with transcript), and PDF
+                for fmt, expected_magic in (("cbz", b"PK\x03\x04"), ("zip", b"PK\x03\x04"), ("pdf", b"%PDF")):
+                    r_exp = client.post(
+                        "/api/manga/projects/export-chapter",
+                        headers=headers,
+                        json={"project_ids": [trn_id], "format": fmt, "chapter_name": "Frieren Ch01"},
+                    )
+                    self.assertEqual(r_exp.status_code, 200, fmt)
+                    self.assertTrue(r_exp.content.startswith(expected_magic), fmt)
+                    if fmt == "zip":
+                        with zipfile.ZipFile(io.BytesIO(r_exp.content), "r") as zf:
+                            self.assertIn("chapter_transcript.md", zf.namelist())
+
+                # Delete series
+                self.assertEqual(client.delete(f"/api/manga/series/{sid}", headers=headers).status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -118,7 +118,26 @@ class MangaProject(BaseModel):
     image_height: int = Field(default=0, ge=0)
     glossary: dict[str, str] = Field(default_factory=dict)
     bubbles: list[MangaBubble] = Field(default_factory=list)
+    series_id: str = Field(default="", max_length=64)
+    chapter_label: str = Field(default="", max_length=80)
+    page_order: int = Field(default=0, ge=0, le=10_000)
     updated_at: str = ""
+
+    @field_validator("series_id")
+    @classmethod
+    def _series(cls, v: str) -> str:
+        v = str(v or "").strip()
+        if v and not _ID_RE.match(v):
+            raise ValueError("Invalid series id.")
+        return v
+
+    @field_validator("chapter_label")
+    @classmethod
+    def _chapter(cls, v: str) -> str:
+        v = str(v or "").strip()
+        if v and not re.fullmatch(r"[^\x00-\x1f<>]{1,80}", v):
+            raise ValueError("Invalid chapter label.")
+        return v
 
     @field_validator("project_id", "workspace_id", "source_artifact_id", "translated_artifact_id")
     @classmethod
@@ -184,6 +203,9 @@ def build_project(
     boxes: Sequence[Any],
     translations: Sequence[str],
     glossary: Optional[dict[str, str]] = None,
+    series_id: str = "",
+    chapter_label: str = "",
+    page_order: int = 0,
 ) -> MangaProject:
     """Create a project from OCR boxes (``OCRBox``-like) and their translations."""
     w, h = _image_size(image_bytes)
@@ -219,6 +241,9 @@ def build_project(
         image_height=h,
         glossary=glossary or {},
         bubbles=bubbles,
+        series_id=series_id,
+        chapter_label=chapter_label,
+        page_order=page_order,
         updated_at=_now(),
     )
 
@@ -320,7 +345,7 @@ class MangaProjectStore:
             if not self.dir.is_dir():
                 return out
             for p in sorted(self.dir.glob("*.json")):
-                if p.is_symlink():
+                if p.is_symlink() or p.name in ("series.json", "style_presets.json"):
                     continue
                 try:
                     out.append(MangaProject.model_validate_json(p.read_text(encoding="utf-8")))

@@ -14,7 +14,15 @@
           <span id="sub-title" data-tauri-drag-region>Live Subtitles</span>
         </div>
         <div class="sub-actions">
+          <select id="sub-series" title="Series Glossary (locks character names)">
+            <option value="">Glossary: None</option>
+          </select>
           <button id="btn-toggle-orig" title="Show/Hide Original Text">原</button>
+          <button id="btn-toggle-romaji" class="on" title="Show/Hide Romaji / Latin Reading">Aa</button>
+          <button id="btn-toggle-tts" title="Read New Lines Aloud (TTS)">🔇</button>
+          <button id="btn-font-dn" title="Smaller Font">A-</button>
+          <button id="btn-font-up" title="Larger Font">A+</button>
+          <button id="btn-history" title="Recent Lines Transcript">📜</button>
           <button id="btn-copy" title="Copy Translation">📋</button>
           <button id="btn-resnip" title="Select New Region">✂</button>
           <button id="btn-pause" title="Pause / Resume Watching">⏸</button>
@@ -23,10 +31,11 @@
       </div>
       <div id="sub-body">
         <div id="sub-original" class="sub-original hidden"></div>
+        <div id="sub-romaji" class="sub-romaji hidden"></div>
         <div id="sub-translated" class="sub-translated">Watching selected screen region…</div>
+        <div id="sub-history" class="sub-history hidden"></div>
       </div>
     </div>
     <script src="subtitle.js"></script>
   </body>
 </html>
-

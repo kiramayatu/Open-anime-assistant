@@ -1317,7 +1317,16 @@ class BasicMemoryAgent(AgentInterface):
                     getattr(self, "_workspace_manager", None), "root_dir", "generated_files"
                 )
                 with PersonalMemoryStore(ws_root) as mstore:
-                    mem_block = mstore.build_memory_prompt_block(raw_user_text)
+                    mem_block, recalled_items = mstore.build_memory_prompt_block_with_items(raw_user_text)
+                self._last_recalled_memories = [
+                    {
+                        "memory_id": m.memory_id,
+                        "category": m.category,
+                        "content": m.content[:180],
+                        "pinned": bool(m.pinned),
+                    }
+                    for m in recalled_items
+                ]
                 if mem_block:
                     _append_turn_context(messages, "[Personal Memory Context]", mem_block)
                 with AssistantKnowledgeStore(ws_root) as kstore:

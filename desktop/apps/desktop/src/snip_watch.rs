@@ -205,15 +205,41 @@ pub(crate) fn start_pin_watch_loop(app: AppHandle, region: CaptureRegion) -> Res
                 .await
                 .ok()
                 .and_then(|r| r.ok());
-            let Some(frame) = cap else {
+            let Some(mut frame) = cap else {
                 continue;
             };
             if !is_screen_changed(prev_hash, frame.dhash, 3) {
                 continue;
             }
+            // Typewriter stability debounce: wait briefly so animated dialogue boxes finish drawing
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(280)).await;
+                if gen_ref.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
+                let next_cap =
+                    tokio::task::spawn_blocking(move || capture_screen(1024, Some(region)))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok());
+                if let Some(next_frame) = next_cap {
+                    let settled = is_frame_settled(frame.dhash, next_frame.dhash);
+                    frame = next_frame;
+                    if settled {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if gen_ref.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
             prev_hash = Some(frame.dhash);
 
             let cfg = st.settings.lock().unwrap().clone();
+            let series_id = st.pin_watch_series_id.lock().unwrap().clone();
+            let include_romaji = st.pin_watch_romaji.load(Ordering::SeqCst);
             let api_key = st.store.load_api_key();
             let base = cfg
                 .connection
@@ -243,6 +269,8 @@ pub(crate) fn start_pin_watch_loop(app: AppHandle, region: CaptureRegion) -> Res
                 .json(&serde_json::json!({
                     "image_data_url": frame.data_url,
                     "target_lang": target_lang,
+                    "include_romaji": include_romaji,
+                    "series_id": series_id,
                 }));
             if !api_key.trim().is_empty() {
                 req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
@@ -258,6 +286,7 @@ pub(crate) fn start_pin_watch_loop(app: AppHandle, region: CaptureRegion) -> Res
                             "mode": "screen",
                             "status": "ok",
                             "originalText": json.get("original_text").and_then(|v| v.as_str()).unwrap_or(""),
+                            "romanization": json.get("romanization").and_then(|v| v.as_str()).unwrap_or(""),
                             "translatedText": json.get("translated_text").and_then(|v| v.as_str()).unwrap_or(""),
                             "targetLang": target_lang,
                         });
@@ -348,6 +377,72 @@ pub(crate) fn stop_pin_watch(app: AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+pub(crate) fn set_pin_watch_options(
+    state: State<'_, AppState>,
+    series_id: Option<String>,
+    include_romaji: Option<bool>,
+) {
+    if let Some(sid) = series_id {
+        let clean = sid.trim();
+        if clean.is_empty()
+            || (clean.len() <= 64
+                && clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        {
+            *state.pin_watch_series_id.lock().unwrap() = clean.to_string();
+        }
+    }
+    if let Some(rom) = include_romaji {
+        state.pin_watch_romaji.store(rom, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn pin_watch_list_series(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let cfg = state.settings.lock().unwrap().clone();
+    let api_key = state.store.load_api_key();
+    let base = cfg
+        .connection
+        .server_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let accept_invalid = cfg.connection.accept_self_signed_tls && is_local_server_url(&base);
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(accept_invalid)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client.get(format!("{base}/api/manga/series"));
+    if !api_key.trim().is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Ok(serde_json::json!({ "series": [] }));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn set_subtitle_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("subtitle") {
+        win.set_ignore_cursor_events(enabled)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn is_frame_settled(prev_hash: u64, next_hash: u64) -> bool {
+    !is_screen_changed(Some(prev_hash), next_hash, 2)
+}
+
+#[tauri::command]
 pub(crate) fn pin_watch_status(state: State<'_, AppState>) -> serde_json::Value {
     let audio_active = state.audio_sub_active.load(Ordering::SeqCst);
     let pin_active = state.pin_watch_active.load(Ordering::SeqCst);
@@ -359,6 +454,8 @@ pub(crate) fn pin_watch_status(state: State<'_, AppState>) -> serde_json::Value 
         } else {
             state.pin_watch_paused.load(Ordering::SeqCst)
         },
+        "seriesId": state.pin_watch_series_id.lock().unwrap().clone(),
+        "includeRomaji": state.pin_watch_romaji.load(Ordering::SeqCst),
         "lastPayload": state.pin_watch_last.lock().unwrap().clone(),
     })
 }
@@ -470,5 +567,17 @@ pub(crate) async fn submit_region_translate(
     }
 
     Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typewriter_stability_check_detects_settled_vs_animating_frames() {
+        assert!(is_frame_settled(0xAAAA_BBBB_CCCC_DDDD, 0xAAAA_BBBB_CCCC_DDDD));
+        assert!(is_frame_settled(0xAAAA_BBBB_CCCC_DDDD, 0xAAAA_BBBB_CCCC_DDDC));
+        assert!(!is_frame_settled(0xAAAA_BBBB_CCCC_DDDD, 0xAAAA_BBBB_CCCC_0000));
+    }
 }
 

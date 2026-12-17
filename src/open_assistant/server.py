@@ -21,6 +21,8 @@ from .mcp_routes import init_mcp_routes
 from .avatar_manager import init_avatar_model_routes
 from .resource_manager import init_resource_manager_routes
 from .manga_routes import init_manga_routes
+from .routine_routes import init_routine_routes
+from .routines import RoutineScheduler
 from .service_context import ServiceContext
 from .config_manager.utils import Config
 
@@ -218,6 +220,25 @@ class WebSocketServer:
         self.app.include_router(
             init_manga_routes(default_context_cache=self.default_context_cache),
         )
+        ws_handler_ref = getattr(self.default_context_cache, "_ws_handler", None)
+        self.app.include_router(
+            init_routine_routes(
+                default_context_cache=self.default_context_cache,
+                ws_handler=ws_handler_ref,
+            ),
+        )
+        self._routine_scheduler = RoutineScheduler(
+            default_context_cache=self.default_context_cache,
+            ws_handler=ws_handler_ref,
+        )
+
+        @self.app.on_event("startup")
+        async def _start_routine_scheduler():
+            self._routine_scheduler.start()
+
+        @self.app.on_event("shutdown")
+        async def _stop_routine_scheduler():
+            await self._routine_scheduler.stop()
 
         # Initialize and include proxy routes if proxy is enabled
         if hasattr(system_config, "enable_proxy") and system_config.enable_proxy:

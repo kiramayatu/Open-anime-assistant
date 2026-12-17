@@ -1,0 +1,78 @@
+name: CI — Python, JS & Rust Desktop Tests
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  python-and-js-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Setup Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --python 3.12
+
+      - name: Run Python unit & security tests
+        env:
+          HF_HUB_OFFLINE: "1"
+          PYTHONPATH: "src"
+        run: uv run --python 3.12 python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Setup Node.js for JS syntax checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax check frontend & desktop JS files
+        run: |
+          for f in \
+            frontend/assets/main-llmprovider-stage4.2.js \
+            frontend/assets/main-llmprovider-stage4.js \
+            frontend/assets/manga-editor.js \
+            frontend/assets/custom-commands.js \
+            frontend/assets/resource-manager.js \
+            frontend/assets/desktop-mode-bridge.js \
+            frontend/assets/external-skill-importer.js \
+            frontend/assets/mobile-pwa.js \
+            desktop/apps/desktop/ui/bubble/bubble.js \
+            desktop/apps/desktop/ui/settings/settings.js; do
+            if [ -f "$f" ]; then
+              node --check "$f"
+            fi
+          done
+
+  rust-desktop-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libxss-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+
+      - name: Run Rust desktop workspace unit tests
+        run: cargo test --manifest-path desktop/Cargo.toml
+

@@ -90,6 +90,21 @@ body {
   background: rgba(244, 114, 182, 0.25);
 }
 
+.sub-actions button.on {
+  background: rgba(99, 102, 241, 0.38);
+  border-color: rgba(129, 140, 248, 0.65);
+}
+
+.sub-actions select {
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e2e8f0;
+  border-radius: 6px;
+  padding: 2px 5px;
+  font-size: 10.5px;
+  max-width: 118px;
+}
+
 .sub-actions button.danger:hover {
   background: rgba(239, 68, 68, 0.45);
 }
@@ -111,8 +126,18 @@ body {
   line-height: 1.35;
 }
 
-.sub-original.hidden {
+.sub-original.hidden,
+.sub-romaji.hidden,
+.sub-history.hidden {
   display: none;
+}
+
+.sub-romaji {
+  font-size: 12px;
+  font-style: italic;
+  color: #a5b4fc;
+  white-space: pre-wrap;
+  line-height: 1.3;
 }
 
 .sub-translated {
@@ -122,5 +147,32 @@ body {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
   white-space: pre-wrap;
   line-height: 1.4;
+}
+
+.sub-history {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.sub-hrow {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.sub-hrow:hover {
+  background: rgba(244, 114, 182, 0.18);
 }
 

@@ -761,21 +761,28 @@ $("btn-live-audio-sub")?.addEventListener("click", async () => {
   }
 });
 
-let latestReleaseUrl = "";
+let latestUpdateInfo = null;
+let updateDownloaded = false;
 $("btn-check-updates")?.addEventListener("click", async () => {
   if (!invoke) return;
   const stEl = $("update-status");
   const dlBtn = $("btn-download-update");
+  updateDownloaded = false;
   if (stEl) stEl.textContent = "Checking GitHub Releases…";
   try {
     const info = await invoke("check_for_updates");
+    latestUpdateInfo = info;
     const verLine = $("update-version-line");
     if (verLine) {
       verLine.textContent = `Installed: v${info.currentVersion} · Latest: v${info.latestVersion || info.currentVersion}`;
     }
-    if (info.updateAvailable && info.releaseUrl) {
-      latestReleaseUrl = info.releaseUrl;
-      if (dlBtn) dlBtn.style.display = "inline-flex";
+    if (info.updateAvailable && (info.assetUrl || info.releaseUrl)) {
+      if (dlBtn) {
+        dlBtn.style.display = "inline-flex";
+        dlBtn.textContent = info.assetUrl && info.checksumsUrl
+          ? `Download Verified Update (${info.assetName})`
+          : "Open Release Page";
+      }
       if (stEl) stEl.textContent = `Update available: ${info.releaseName || "v" + info.latestVersion}`;
     } else {
       if (dlBtn) dlBtn.style.display = "none";
@@ -787,8 +794,34 @@ $("btn-check-updates")?.addEventListener("click", async () => {
 });
 
 $("btn-download-update")?.addEventListener("click", async () => {
-  if (latestReleaseUrl && invoke) {
-    await invoke("open_external_url", { url: latestReleaseUrl }).catch(() => {});
+  if (!latestUpdateInfo || !invoke) return;
+  const stEl = $("update-status");
+  const dlBtn = $("btn-download-update");
+  if (updateDownloaded) {
+    await invoke("open_downloads_folder").catch(() => {});
+    return;
+  }
+  if (latestUpdateInfo.assetUrl && latestUpdateInfo.checksumsUrl) {
+    if (dlBtn) dlBtn.disabled = true;
+    if (stEl) stEl.textContent = `Downloading & verifying SHA-256 for ${latestUpdateInfo.assetName}…`;
+    try {
+      const res = await invoke("download_and_verify_update", {
+        assetUrl: latestUpdateInfo.assetUrl,
+        assetName: latestUpdateInfo.assetName,
+        checksumsUrl: latestUpdateInfo.checksumsUrl,
+      });
+      updateDownloaded = true;
+      if (stEl) stEl.textContent = `✓ SHA-256 verified! Saved to ${res.savedPath}`;
+      if (dlBtn) dlBtn.textContent = "Open Downloads Folder";
+    } catch (err) {
+      if (stEl) stEl.textContent = `Verified download failed: ${err}`;
+    } finally {
+      if (dlBtn) dlBtn.disabled = false;
+    }
+    return;
+  }
+  if (latestUpdateInfo.releaseUrl) {
+    await invoke("open_external_url", { url: latestUpdateInfo.releaseUrl }).catch(() => {});
   }
 });
 

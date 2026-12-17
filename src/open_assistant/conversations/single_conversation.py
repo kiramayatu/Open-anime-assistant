@@ -335,6 +335,17 @@ async def process_single_conversation(
             await asyncio.gather(*tts_manager.task_list)
             await websocket_send(json.dumps({"type": "backend-synth-complete"}))
 
+        # Emit memory provenance metadata if Hybrid RAG injected personal memories this turn
+        recalled_mems = getattr(context.agent_engine, "_last_recalled_memories", None)
+        if recalled_mems:
+            try:
+                setattr(context.agent_engine, "_last_recalled_memories", [])
+                await websocket_send(
+                    json.dumps({"type": "memory-provenance", "memories": recalled_mems})
+                )
+            except Exception as prov_exc:
+                logger.debug(f"Memory provenance emit skipped: {prov_exc}")
+
         await finalize_conversation_turn(
             tts_manager=tts_manager,
             websocket_send=websocket_send,

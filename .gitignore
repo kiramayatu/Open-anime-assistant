@@ -98,6 +98,7 @@ tmp/
 private/
 mcp_servers.json
 .custom_commands.json
+.routines.json
 .resource_modules.json
 .manga_projects/
 

@@ -65,6 +65,9 @@ jobs:
           conf.write_text(json.dumps(data, indent=2) + "\n")
           PY
 
+      - name: Run Rust desktop unit tests
+        run: cargo test --manifest-path desktop/Cargo.toml
+
       - name: Build Tauri Release Bundle
         working-directory: desktop/apps/desktop
         run: cargo tauri build --bundles ${{ matrix.bundles }}
